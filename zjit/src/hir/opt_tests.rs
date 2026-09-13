@@ -450,7 +450,7 @@ mod hir_opt_tests {
           v10:Fixnum[7] = Const Value(7)
           v12:Fixnum[0] = Const Value(0)
           PatchPoint MethodRedefined(Integer@0x1000, /@0x1008, cme:0x1010)
-          v23:Integer = FixnumDiv v10, v12
+          v23:Fixnum = FixnumDiv v10, v12
           CheckInterrupts
           Return v23
         ");
@@ -691,7 +691,7 @@ mod hir_opt_tests {
           v15:Fixnum[6] = Const Value(6)
           PatchPoint MethodRedefined(Integer@0x1008, /@0x1010, cme:0x1018)
           v26:Fixnum = GuardType v10, Fixnum recompile
-          v27:Integer = FixnumDiv v26, v15
+          v27:Fixnum = FixnumDiv v26, v15
           CheckInterrupts
           Return v27
         ");
@@ -722,9 +722,102 @@ mod hir_opt_tests {
           v15:Fixnum[-8] = Const Value(-8)
           PatchPoint MethodRedefined(Integer@0x1008, /@0x1010, cme:0x1018)
           v26:Fixnum = GuardType v10, Fixnum recompile
+          v27:Fixnum = FixnumDiv v26, v15
+          CheckInterrupts
+          Return v27
+        ");
+    }
+
+    #[test]
+    fn test_fixnum_div_unknown_left_by_negative_one_returns_integer() {
+        eval("
+            def test(n)
+              n / -1
+            end
+            test 1; test 2
+        ");
+        assert_snapshot!(hir_string("test"), @"
+        fn test@<compiled>:3:
+        bb1():
+          EntryPoint interpreter
+          v1:BasicObject = LoadSelf
+          v2:CPtr = LoadSP
+          v3:BasicObject = LoadField v2, :n@0x1000
+          Jump bb3(v1, v3)
+        bb2():
+          EntryPoint JIT(0)
+          v6:BasicObject = LoadArg :self@0
+          v7:BasicObject = LoadArg :n@1
+          Jump bb3(v6, v7)
+        bb3(v9:BasicObject, v10:BasicObject):
+          v15:Fixnum[-1] = Const Value(-1)
+          PatchPoint MethodRedefined(Integer@0x1008, /@0x1010, cme:0x1018)
+          v26:Fixnum = GuardType v10, Fixnum recompile
           v27:Integer = FixnumDiv v26, v15
           CheckInterrupts
           Return v27
+        ");
+    }
+
+    #[test]
+    fn test_fixnum_div_fixnum_min_left_unknown_right_returns_integer() {
+        eval(&format!("
+            def test(n)
+              {RUBY_FIXNUM_MIN} / n
+            end
+            test 1; test 2
+        "));
+        assert_snapshot!(hir_string("test"), @"
+        fn test@<compiled>:3:
+        bb1():
+          EntryPoint interpreter
+          v1:BasicObject = LoadSelf
+          v2:CPtr = LoadSP
+          v3:BasicObject = LoadField v2, :n@0x1000
+          Jump bb3(v1, v3)
+        bb2():
+          EntryPoint JIT(0)
+          v6:BasicObject = LoadArg :self@0
+          v7:BasicObject = LoadArg :n@1
+          Jump bb3(v6, v7)
+        bb3(v9:BasicObject, v10:BasicObject):
+          v14:Fixnum[-4611686018427387904] = Const Value(-4611686018427387904)
+          PatchPoint MethodRedefined(Integer@0x1008, /@0x1010, cme:0x1018)
+          v27:Fixnum = GuardType v10, Fixnum
+          v28:Integer = FixnumDiv v14, v27
+          CheckInterrupts
+          Return v28
+        ");
+    }
+
+    #[test]
+    fn test_fixnum_div_non_min_left_unknown_right_returns_fixnum() {
+        eval("
+            def test(n)
+              7 / n
+            end
+            test 1; test 2
+        ");
+        assert_snapshot!(hir_string("test"), @"
+        fn test@<compiled>:3:
+        bb1():
+          EntryPoint interpreter
+          v1:BasicObject = LoadSelf
+          v2:CPtr = LoadSP
+          v3:BasicObject = LoadField v2, :n@0x1000
+          Jump bb3(v1, v3)
+        bb2():
+          EntryPoint JIT(0)
+          v6:BasicObject = LoadArg :self@0
+          v7:BasicObject = LoadArg :n@1
+          Jump bb3(v6, v7)
+        bb3(v9:BasicObject, v10:BasicObject):
+          v14:Fixnum[7] = Const Value(7)
+          PatchPoint MethodRedefined(Integer@0x1008, /@0x1010, cme:0x1018)
+          v27:Fixnum = GuardType v10, Fixnum
+          v28:Fixnum = FixnumDiv v14, v27
+          CheckInterrupts
+          Return v28
         ");
     }
 
@@ -2143,6 +2236,43 @@ mod hir_opt_tests {
           PopInlineFrame
           v140:NilClass = Const Value(nil)
           Return v140
+        ");
+    }
+
+    #[test]
+    fn test_eliminate_empty_inline_frames_with_dead_snapshot() {
+        eval("
+            def add(a, b) = a + b
+            def test = add(1, 2) + add(3, 4)
+            test
+        ");
+
+        // `add` is inlined at both call sites, giving two `PushInlineFrame`/`PopInlineFrame`
+        // pairs. The first pair keeps `add`'s `PatchPoint` and `CheckInterrupts`, which the
+        // deduplication passes leave on the earliest copy, so it has real work between it and
+        // survives. The second pair and its body are optimized away entirely.
+        assert_snapshot!(hir_string("test"), @"
+        fn test@<compiled>:3:
+        bb1():
+          EntryPoint interpreter
+          v1:BasicObject = LoadSelf
+          Jump bb3(v1)
+        bb2():
+          EntryPoint JIT(0)
+          v4:BasicObject = LoadArg :self@0
+          Jump bb3(v4)
+        bb3(v6:BasicObject):
+          v11:Fixnum[1] = Const Value(1)
+          v13:Fixnum[2] = Const Value(2)
+          PatchPoint MethodRedefined(Object@0x1000, add@0x1008, cme:0x1010)
+          v32:ObjectSubclass[class_exact*:Object@VALUE(0x1000)] = GuardType v6, ObjectSubclass[class_exact*:Object@VALUE(0x1000)] recompile
+          PushInlineFrame :add, v32 (0x1038), num_args=2
+          PatchPoint MethodRedefined(Integer@0x1058, +@0x1060, cme:0x1068)
+          v88:Fixnum[3] = Const Value(3)
+          CheckInterrupts
+          PopInlineFrame
+          v90:Fixnum[10] = Const Value(10)
+          Return v90
         ");
     }
 
@@ -10369,8 +10499,14 @@ mod hir_opt_tests {
           StoreField v6, :@foo@0x1002, v10
           Jump bb4()
         bb6():
-          v22:CShape[0x1003] = GuardBitEquals v15, CShape(0x1003) recompile
+          v22:CShape[0x1003] = Const CShape(0x1003)
+          v23:CBool = IsBitEqual v15, v22
+          CondBranch v23, bb7(), bb8()
+        bb7():
           StoreField v6, :@foo@0x1004, v10
+          Jump bb4()
+        bb8():
+          SetIvar v6, :@foo, v10
           Jump bb4()
         bb4():
           CheckInterrupts
@@ -13016,6 +13152,183 @@ mod hir_opt_tests {
     }
 
     #[test]
+    fn test_optimize_string_byteslice_fixnum() {
+        eval(r#"
+            def test(s, beg, len) = s.byteslice(beg, len)
+            test("foo", 0, 1)
+        "#);
+        assert_snapshot!(hir_string("test"), @"
+        fn test@<compiled>:2:
+        bb1():
+          EntryPoint interpreter
+          v1:BasicObject = LoadSelf
+          v2:CPtr = LoadSP
+          v3:BasicObject = LoadField v2, :s@0x1000
+          v4:BasicObject = LoadField v2, :beg@0x1001
+          v5:BasicObject = LoadField v2, :len@0x1002
+          Jump bb3(v1, v3, v4, v5)
+        bb2():
+          EntryPoint JIT(0)
+          v8:BasicObject = LoadArg :self@0
+          v9:BasicObject = LoadArg :s@1
+          v10:BasicObject = LoadArg :beg@2
+          v11:BasicObject = LoadArg :len@3
+          Jump bb3(v8, v9, v10, v11)
+        bb3(v13:BasicObject, v14:BasicObject, v15:BasicObject, v16:BasicObject):
+          PatchPoint NoSingletonClass(String@0x1008)
+          PatchPoint MethodRedefined(String@0x1008, byteslice@0x1010, cme:0x1018)
+          v32:StringExact = GuardType v14, StringExact recompile
+          v33:Fixnum = GuardType v15, Fixnum
+          v34:Fixnum = GuardType v16, Fixnum
+          v35:StringExact|NilClass = StringByteslice v32, v33, v34
+          CheckInterrupts
+          Return v35
+        ");
+    }
+
+    #[test]
+    fn test_do_not_optimize_string_byteslice_non_fixnum() {
+        eval(r#"
+            def test(s, beg, len) = s.byteslice(beg, len)
+            test("foo", 0.0, 1.0)
+        "#);
+        assert_snapshot!(hir_string("test"), @"
+        fn test@<compiled>:2:
+        bb1():
+          EntryPoint interpreter
+          v1:BasicObject = LoadSelf
+          v2:CPtr = LoadSP
+          v3:BasicObject = LoadField v2, :s@0x1000
+          v4:BasicObject = LoadField v2, :beg@0x1001
+          v5:BasicObject = LoadField v2, :len@0x1002
+          Jump bb3(v1, v3, v4, v5)
+        bb2():
+          EntryPoint JIT(0)
+          v8:BasicObject = LoadArg :self@0
+          v9:BasicObject = LoadArg :s@1
+          v10:BasicObject = LoadArg :beg@2
+          v11:BasicObject = LoadArg :len@3
+          Jump bb3(v8, v9, v10, v11)
+        bb3(v13:BasicObject, v14:BasicObject, v15:BasicObject, v16:BasicObject):
+          PatchPoint NoSingletonClass(String@0x1008)
+          PatchPoint MethodRedefined(String@0x1008, byteslice@0x1010, cme:0x1018)
+          v32:StringExact = GuardType v14, StringExact recompile
+          v33:BasicObject = CCallVariadic v32, :String#byteslice@0x1040, v15, v16
+          CheckInterrupts
+          Return v33
+        ");
+    }
+
+    #[test]
+    fn test_do_not_optimize_string_byteslice_one_arg() {
+        eval(r#"
+            def test(s, beg) = s.byteslice(beg)
+            test("foo", 0)
+        "#);
+        assert_snapshot!(hir_string("test"), @"
+        fn test@<compiled>:2:
+        bb1():
+          EntryPoint interpreter
+          v1:BasicObject = LoadSelf
+          v2:CPtr = LoadSP
+          v3:BasicObject = LoadField v2, :s@0x1000
+          v4:BasicObject = LoadField v2, :beg@0x1001
+          Jump bb3(v1, v3, v4)
+        bb2():
+          EntryPoint JIT(0)
+          v7:BasicObject = LoadArg :self@0
+          v8:BasicObject = LoadArg :s@1
+          v9:BasicObject = LoadArg :beg@2
+          Jump bb3(v7, v8, v9)
+        bb3(v11:BasicObject, v12:BasicObject, v13:BasicObject):
+          PatchPoint NoSingletonClass(String@0x1008)
+          PatchPoint MethodRedefined(String@0x1008, byteslice@0x1010, cme:0x1018)
+          v28:StringExact = GuardType v12, StringExact recompile
+          v29:BasicObject = CCallVariadic v28, :String#byteslice@0x1040, v13
+          CheckInterrupts
+          Return v29
+        ");
+    }
+
+    #[test]
+    fn test_do_not_optimize_string_byteslice_three_args() {
+        eval(r#"
+            def test(s, beg, len, extra)
+              s.byteslice(beg, len, extra)
+            rescue ArgumentError
+              nil
+            end
+            test("foo", 0, 1, 2)
+        "#);
+        assert_snapshot!(hir_string("test"), @"
+        fn test@<compiled>:3:
+        bb1():
+          EntryPoint interpreter
+          v1:BasicObject = LoadSelf
+          v2:CPtr = LoadSP
+          v3:BasicObject = LoadField v2, :s@0x1000
+          v4:BasicObject = LoadField v2, :beg@0x1001
+          v5:BasicObject = LoadField v2, :len@0x1002
+          v6:BasicObject = LoadField v2, :extra@0x1003
+          Jump bb3(v1, v3, v4, v5, v6)
+        bb2():
+          EntryPoint JIT(0)
+          v9:BasicObject = LoadArg :self@0
+          v10:BasicObject = LoadArg :s@1
+          v11:BasicObject = LoadArg :beg@2
+          v12:BasicObject = LoadArg :len@3
+          v13:BasicObject = LoadArg :extra@4
+          Jump bb3(v9, v10, v11, v12, v13)
+        bb3(v15:BasicObject, v16:BasicObject, v17:BasicObject, v18:BasicObject, v19:BasicObject):
+          PatchPoint NoSingletonClass(String@0x1008)
+          PatchPoint MethodRedefined(String@0x1008, byteslice@0x1010, cme:0x1018)
+          v37:StringExact = GuardType v16, StringExact recompile
+          v38:BasicObject = CCallVariadic v37, :String#byteslice@0x1040, v17, v18, v19
+          CheckInterrupts
+          Return v38
+        ");
+    }
+
+    #[test]
+    fn test_string_byteslice_result_may_be_nil() {
+        eval(r#"
+            def test(s, beg, len) = s.byteslice(beg, len).length
+            test("foo", 0, 1)
+        "#);
+        assert_snapshot!(hir_string("test"), @"
+        fn test@<compiled>:2:
+        bb1():
+          EntryPoint interpreter
+          v1:BasicObject = LoadSelf
+          v2:CPtr = LoadSP
+          v3:BasicObject = LoadField v2, :s@0x1000
+          v4:BasicObject = LoadField v2, :beg@0x1001
+          v5:BasicObject = LoadField v2, :len@0x1002
+          Jump bb3(v1, v3, v4, v5)
+        bb2():
+          EntryPoint JIT(0)
+          v8:BasicObject = LoadArg :self@0
+          v9:BasicObject = LoadArg :s@1
+          v10:BasicObject = LoadArg :beg@2
+          v11:BasicObject = LoadArg :len@3
+          Jump bb3(v8, v9, v10, v11)
+        bb3(v13:BasicObject, v14:BasicObject, v15:BasicObject, v16:BasicObject):
+          PatchPoint NoSingletonClass(String@0x1008)
+          PatchPoint MethodRedefined(String@0x1008, byteslice@0x1010, cme:0x1018)
+          v35:StringExact = GuardType v14, StringExact recompile
+          v36:Fixnum = GuardType v15, Fixnum
+          v37:Fixnum = GuardType v16, Fixnum
+          v38:StringExact|NilClass = StringByteslice v35, v36, v37
+          PatchPoint NoSingletonClass(String@0x1008)
+          PatchPoint MethodRedefined(String@0x1008, length@0x1040, cme:0x1048)
+          v42:StringExact = GuardType v38, StringExact recompile
+          v43:Fixnum = CCall v42, :String#length@0x1070
+          CheckInterrupts
+          Return v43
+        ");
+    }
+
+    #[test]
     fn test_elide_string_getbyte_fixnum() {
         eval(r#"
             def test(s, i)
@@ -14667,31 +14980,38 @@ mod hir_opt_tests {
           v5:BasicObject = LoadArg :self@0
           Jump bb3(v5)
         bb3(v8:BasicObject):
-          v49:NilClass = Const Value(nil)
+          v70:NilClass = Const Value(nil)
           v13:ArrayExact = NewArray
           v19:ArrayExact = ToArray v13
-          v21:BasicObject = Send v8, :foo, v19 # SendFallbackReason: Complex argument passing
-          v25:StringExact[VALUE(0x1000)] = Const Value(VALUE(0x1000))
+          v49:CInt64 = ArrayLength v19
+          v50:CInt64[0] = GuardBitEquals v49, CInt64(0) recompile
+          PatchPoint MethodRedefined(Object@0x1000, foo@0x1008, cme:0x1010)
+          v52:ObjectSubclass[class_exact*:Object@VALUE(0x1000)] = GuardType v8, ObjectSubclass[class_exact*:Object@VALUE(0x1000)] recompile
+          PushInlineFrame :foo, v52 (0x1038), num_args=0
+          PatchPoint MethodRedefined(Object@0x1000, itself@0x1058, cme:0x1060)
+          CheckInterrupts
+          PopInlineFrame
+          v25:StringExact[VALUE(0x1088)] = Const Value(VALUE(0x1088))
           v26:StringExact = StringCopy v25
           PatchPoint NoEPEscape(test)
           v31:ArrayExact = ToArray v13
           v33:BasicObject = Send v26, :display, v31 # SendFallbackReason: Complex argument passing
           PatchPoint NoEPEscape(test)
           v41:ArrayExact = ToArray v13
-          v43:BasicObject = Send v8, :itself, v41 # SendFallbackReason: Complex argument passing
+          v43:BasicObject = Send v52, :itself, v41 # SendFallbackReason: Complex argument passing
           CheckInterrupts
           Return v43
         ");
     }
 
     #[test]
-    fn dont_specialize_call_to_iseq_with_monomorphic_caller_splat() {
+    fn inline_call_to_iseq_with_monomorphic_caller_splat() {
         enable_zjit_stats();
         eval("
-            def foo(*args) = args
+            def foo(a, b) = [a, b]
             def test(args) = foo(*args)
-            test([1])
-            test([2])
+            test([1, 2])
+            test([3, 4])
         ");
         assert_snapshot!(hir_string("test"), @"
         fn test@<compiled>:3:
@@ -14714,9 +15034,458 @@ mod hir_opt_tests {
           IncrCounter zjit_insn_count
           v21:ArrayExact = ToArray v12
           IncrCounter zjit_insn_count
+          IncrCounter caller_splat_profile_monomorphic
+          v32:CInt64 = ArrayLength v21
+          v33:CInt64[2] = GuardBitEquals v32, CInt64(2) recompile
+          v34:CInt64 = CCall v21, :rb_jit_ruby2_keywords_splat_p@0x1001
+          v35:CInt64[0] = GuardBitEquals v34, CInt64(0)
+          IncrCounter caller_splat_optimized
+          PatchPoint MethodRedefined(Object@0x1008, foo@0x1010, cme:0x1018)
+          v38:ObjectSubclass[class_exact*:Object@VALUE(0x1008)] = GuardType v11, ObjectSubclass[class_exact*:Object@VALUE(0x1008)] recompile
+          v39:CInt64[0] = Const CInt64(0)
+          v40:BasicObject = ArrayAref v21, v39
+          v41:CInt64[1] = Const CInt64(1)
+          v42:BasicObject = ArrayAref v21, v41
+          PushInlineFrame :foo, v38 (0x1040), num_args=2
+          IncrCounter inline_iseq_optimized_send_count
+          IncrCounter zjit_insn_count
+          IncrCounter zjit_insn_count
+          IncrCounter zjit_insn_count
+          v57:ArrayExact = NewArray v40, v42
+          IncrCounter zjit_insn_count
+          CheckInterrupts
+          PopInlineFrame
+          IncrCounter zjit_insn_count
+          Return v57
+        ");
+    }
+
+    #[test]
+    fn specialize_call_to_iseq_with_monomorphic_caller_splat() {
+        eval("
+            def foo(arg) = arg + 1
+            def test(args) = foo(*args)
+            test([1])
+            test([2])
+        ");
+        assert_snapshot!(hir_string("test"), @"
+        fn test@<compiled>:3:
+        bb1():
+          EntryPoint interpreter
+          v1:BasicObject = LoadSelf
+          v2:CPtr = LoadSP
+          v3:BasicObject = LoadField v2, :args@0x1000
+          Jump bb3(v1, v3)
+        bb2():
+          EntryPoint JIT(0)
+          v6:BasicObject = LoadArg :self@0
+          v7:BasicObject = LoadArg :args@1
+          Jump bb3(v6, v7)
+        bb3(v9:BasicObject, v10:BasicObject):
+          v16:ArrayExact = ToArray v10
+          v24:CInt64 = ArrayLength v16
+          v25:CInt64[1] = GuardBitEquals v24, CInt64(1) recompile
+          v26:CInt64 = CCall v16, :rb_jit_ruby2_keywords_splat_p@0x1001
+          v27:CInt64[0] = GuardBitEquals v26, CInt64(0)
+          PatchPoint MethodRedefined(Object@0x1008, foo@0x1010, cme:0x1018)
+          v29:ObjectSubclass[class_exact*:Object@VALUE(0x1008)] = GuardType v9, ObjectSubclass[class_exact*:Object@VALUE(0x1008)] recompile
+          v30:CInt64[0] = Const CInt64(0)
+          v31:BasicObject = ArrayAref v16, v30
+          PushInlineFrame :foo, v29 (0x1040), num_args=1
+          v41:Fixnum[1] = Const Value(1)
+          PatchPoint MethodRedefined(Integer@0x1060, +@0x1068, cme:0x1070)
+          v55:Fixnum = GuardType v31, Fixnum recompile
+          v56:Fixnum = FixnumAdd v55, v41
+          CheckInterrupts
+          PopInlineFrame
+          Return v56
+        ");
+    }
+
+    #[test]
+    fn specialize_polymorphic_receiver_with_monomorphic_caller_splat() {
+        set_call_threshold(4);
+        eval("
+            class CallerSplatA
+              def target(*args) = args
+            end
+            class CallerSplatB
+              def target(*args) = args
+            end
+            def test(recv, args) = recv.target(*args)
+            test(CallerSplatA.new, [1])
+            test(CallerSplatB.new, [2])
+            test(CallerSplatA.new, [3])
+            test(CallerSplatB.new, [4])
+        ");
+        assert_snapshot!(hir_string("test"), @"
+        fn test@<compiled>:8:
+        bb1():
+          EntryPoint interpreter
+          v1:BasicObject = LoadSelf
+          v2:CPtr = LoadSP
+          v3:BasicObject = LoadField v2, :recv@0x1000
+          v4:BasicObject = LoadField v2, :args@0x1001
+          Jump bb3(v1, v3, v4)
+        bb2():
+          EntryPoint JIT(0)
+          v7:BasicObject = LoadArg :self@0
+          v8:BasicObject = LoadArg :recv@1
+          v9:BasicObject = LoadArg :args@2
+          Jump bb3(v7, v8, v9)
+        bb3(v11:BasicObject, v12:BasicObject, v13:BasicObject):
+          v19:ArrayExact = ToArray v13
+          v22:CBool = HasType v12, ObjectSubclass[class_exact:CallerSplatA]
+          CondBranch v22, bb5(), bb6()
+        bb5():
+          v25:ObjectSubclass[class_exact:CallerSplatA] = RefineType v12, ObjectSubclass[class_exact:CallerSplatA]
+          PatchPoint NoSingletonClass(CallerSplatA@0x1008)
+          v42:CInt64 = ArrayLength v19
+          v43:CInt64[1] = GuardBitEquals v42, CInt64(1) recompile
+          v44:CInt64 = CCall v19, :rb_jit_ruby2_keywords_splat_p@0x1010
+          v45:CInt64[0] = GuardBitEquals v44, CInt64(0)
+          PatchPoint MethodRedefined(CallerSplatA@0x1008, target@0x1011, cme:0x1018)
+          v47:CInt64[0] = Const CInt64(0)
+          v48:BasicObject = ArrayAref v19, v47
+          v49:ArrayExact = NewArray v48
+          PushInlineFrame :target, v25 (0x1040), num_args=1
+          CheckInterrupts
+          PopInlineFrame
+          Jump bb4(v49)
+        bb6():
+          v28:CBool = HasType v12, ObjectSubclass[class_exact:CallerSplatB]
+          CondBranch v28, bb7(), bb8()
+        bb7():
+          v31:ObjectSubclass[class_exact:CallerSplatB] = RefineType v12, ObjectSubclass[class_exact:CallerSplatB]
+          PatchPoint NoSingletonClass(CallerSplatB@0x1060)
+          v53:CInt64 = ArrayLength v19
+          v54:CInt64[1] = GuardBitEquals v53, CInt64(1) recompile
+          v55:CInt64 = CCall v19, :rb_jit_ruby2_keywords_splat_p@0x1010
+          v56:CInt64[0] = GuardBitEquals v55, CInt64(0)
+          PatchPoint MethodRedefined(CallerSplatB@0x1060, target@0x1011, cme:0x1068)
+          v58:CInt64[0] = Const CInt64(0)
+          v59:BasicObject = ArrayAref v19, v58
+          v60:ArrayExact = NewArray v59
+          PushInlineFrame :target, v31 (0x1090), num_args=1
+          CheckInterrupts
+          PopInlineFrame
+          Jump bb4(v60)
+        bb8():
+          v34:BasicObject = Send v12, :target, v19 # SendFallbackReason: Send: polymorphic call site
+          Jump bb4(v34)
+        bb4(v21:BasicObject):
+          CheckInterrupts
+          Return v21
+        ");
+    }
+
+    #[test]
+    fn specialize_call_to_iseq_with_empty_caller_splat() {
+        eval("
+            def foo(arg = 1) = arg
+            def test(args) = foo(*args)
+            test([])
+            test([])
+        ");
+        assert_snapshot!(hir_string("test"), @"
+        fn test@<compiled>:3:
+        bb1():
+          EntryPoint interpreter
+          v1:BasicObject = LoadSelf
+          v2:CPtr = LoadSP
+          v3:BasicObject = LoadField v2, :args@0x1000
+          Jump bb3(v1, v3)
+        bb2():
+          EntryPoint JIT(0)
+          v6:BasicObject = LoadArg :self@0
+          v7:BasicObject = LoadArg :args@1
+          Jump bb3(v6, v7)
+        bb3(v9:BasicObject, v10:BasicObject):
+          v16:ArrayExact = ToArray v10
+          v24:CInt64 = ArrayLength v16
+          v25:CInt64[0] = GuardBitEquals v24, CInt64(0) recompile
+          PatchPoint MethodRedefined(Object@0x1008, foo@0x1010, cme:0x1018)
+          v27:ObjectSubclass[class_exact*:Object@VALUE(0x1008)] = GuardType v9, ObjectSubclass[class_exact*:Object@VALUE(0x1008)] recompile
+          PushInlineFrame :foo, v27 (0x1040), num_args=0
+          v35:Fixnum[1] = Const Value(1)
+          CheckInterrupts
+          PopInlineFrame
+          Return v35
+        ");
+    }
+
+    #[test]
+    fn specialize_call_to_iseq_with_caller_splat_and_positional_prefix() {
+        eval("
+            def foo(a, b, c) = [a, b, c]
+            def test(args) = foo(1, *args)
+            test([2, 3])
+            test([4, 5])
+        ");
+        assert_snapshot!(hir_string("test"), @"
+        fn test@<compiled>:3:
+        bb1():
+          EntryPoint interpreter
+          v1:BasicObject = LoadSelf
+          v2:CPtr = LoadSP
+          v3:BasicObject = LoadField v2, :args@0x1000
+          Jump bb3(v1, v3)
+        bb2():
+          EntryPoint JIT(0)
+          v6:BasicObject = LoadArg :self@0
+          v7:BasicObject = LoadArg :args@1
+          Jump bb3(v6, v7)
+        bb3(v9:BasicObject, v10:BasicObject):
+          v15:Fixnum[1] = Const Value(1)
+          v18:ArrayExact = ToArray v10
+          v26:CInt64 = ArrayLength v18
+          v27:CInt64[2] = GuardBitEquals v26, CInt64(2) recompile
+          v28:CInt64 = CCall v18, :rb_jit_ruby2_keywords_splat_p@0x1001
+          v29:CInt64[0] = GuardBitEquals v28, CInt64(0)
+          PatchPoint MethodRedefined(Object@0x1008, foo@0x1010, cme:0x1018)
+          v31:ObjectSubclass[class_exact*:Object@VALUE(0x1008)] = GuardType v9, ObjectSubclass[class_exact*:Object@VALUE(0x1008)] recompile
+          v32:CInt64[0] = Const CInt64(0)
+          v33:BasicObject = ArrayAref v18, v32
+          v34:CInt64[1] = Const CInt64(1)
+          v35:BasicObject = ArrayAref v18, v34
+          PushInlineFrame :foo, v31 (0x1040), num_args=3
+          v49:ArrayExact = NewArray v15, v33, v35
+          CheckInterrupts
+          PopInlineFrame
+          Return v49
+        ");
+    }
+
+    #[test]
+    fn specialize_call_to_iseq_with_many_caller_splat_arguments_and_rest_parameter() {
+        eval("
+            def foo(*args) = args.length
+            def test(args) = foo(*args)
+            test([1, 2, 3, 4, 5, 6, 7])
+            test([8, 9, 10, 11, 12, 13, 14])
+        ");
+        assert_snapshot!(hir_string("test"), @"
+        fn test@<compiled>:3:
+        bb1():
+          EntryPoint interpreter
+          v1:BasicObject = LoadSelf
+          v2:CPtr = LoadSP
+          v3:BasicObject = LoadField v2, :args@0x1000
+          Jump bb3(v1, v3)
+        bb2():
+          EntryPoint JIT(0)
+          v6:BasicObject = LoadArg :self@0
+          v7:BasicObject = LoadArg :args@1
+          Jump bb3(v6, v7)
+        bb3(v9:BasicObject, v10:BasicObject):
+          v16:ArrayExact = ToArray v10
+          v24:CInt64 = ArrayLength v16
+          v25:CInt64[7] = GuardBitEquals v24, CInt64(7) recompile
+          v26:CInt64 = CCall v16, :rb_jit_ruby2_keywords_splat_p@0x1001
+          v27:CInt64[0] = GuardBitEquals v26, CInt64(0)
+          PatchPoint MethodRedefined(Object@0x1008, foo@0x1010, cme:0x1018)
+          v29:ObjectSubclass[class_exact*:Object@VALUE(0x1008)] = GuardType v9, ObjectSubclass[class_exact*:Object@VALUE(0x1008)] recompile
+          v30:CInt64[0] = Const CInt64(0)
+          v31:BasicObject = ArrayAref v16, v30
+          v32:CInt64[1] = Const CInt64(1)
+          v33:BasicObject = ArrayAref v16, v32
+          v34:CInt64[2] = Const CInt64(2)
+          v35:BasicObject = ArrayAref v16, v34
+          v36:CInt64[3] = Const CInt64(3)
+          v37:BasicObject = ArrayAref v16, v36
+          v38:CInt64[4] = Const CInt64(4)
+          v39:BasicObject = ArrayAref v16, v38
+          v40:CInt64[5] = Const CInt64(5)
+          v41:BasicObject = ArrayAref v16, v40
+          v42:CInt64[6] = Const CInt64(6)
+          v43:BasicObject = ArrayAref v16, v42
+          v44:ArrayExact = NewArray v31, v33, v35, v37, v39, v41, v43
+          PushInlineFrame :foo, v29 (0x1040), num_args=1
+          PatchPoint NoSingletonClass(Array@0x1060)
+          PatchPoint MethodRedefined(Array@0x1060, length@0x1068, cme:0x1070)
+          v68:CInt64 = ArrayLength v44
+          v69:Fixnum = BoxFixnum v68
+          CheckInterrupts
+          PopInlineFrame
+          Return v69
+        ");
+    }
+
+    #[test]
+    fn specialize_call_to_iseq_with_caller_splat_and_complex_parameters() {
+        eval("
+            def foo(a, b = 2, *rest, z, k: 40) = [a, b, rest, z, k]
+            def test(args) = foo(1, *args)
+            test([3, 4, 5])
+            test([6, 7, 8])
+        ");
+        assert_snapshot!(hir_string("test"), @"
+        fn test@<compiled>:3:
+        bb1():
+          EntryPoint interpreter
+          v1:BasicObject = LoadSelf
+          v2:CPtr = LoadSP
+          v3:BasicObject = LoadField v2, :args@0x1000
+          Jump bb3(v1, v3)
+        bb2():
+          EntryPoint JIT(0)
+          v6:BasicObject = LoadArg :self@0
+          v7:BasicObject = LoadArg :args@1
+          Jump bb3(v6, v7)
+        bb3(v9:BasicObject, v10:BasicObject):
+          v15:Fixnum[1] = Const Value(1)
+          v18:ArrayExact = ToArray v10
+          v26:CInt64 = ArrayLength v18
+          v27:CInt64[3] = GuardBitEquals v26, CInt64(3) recompile
+          v28:CInt64 = CCall v18, :rb_jit_ruby2_keywords_splat_p@0x1001
+          v29:CInt64[0] = GuardBitEquals v28, CInt64(0)
+          PatchPoint MethodRedefined(Object@0x1008, foo@0x1010, cme:0x1018)
+          v31:ObjectSubclass[class_exact*:Object@VALUE(0x1008)] = GuardType v9, ObjectSubclass[class_exact*:Object@VALUE(0x1008)] recompile
+          v32:CInt64[0] = Const CInt64(0)
+          v33:BasicObject = ArrayAref v18, v32
+          v34:CInt64[1] = Const CInt64(1)
+          v35:BasicObject = ArrayAref v18, v34
+          v36:ArrayExact = NewArray v35
+          v37:CInt64[2] = Const CInt64(2)
+          v38:BasicObject = ArrayAref v18, v37
+          v39:Fixnum[40] = Const Value(40)
+          v63:Fixnum[0] = Const Value(0)
+          PushInlineFrame :foo, v31 (0x1040), num_args=5
+          v58:ArrayExact = NewArray v15, v33, v36, v38, v39
+          CheckInterrupts
+          PopInlineFrame
+          Return v58
+        ");
+    }
+
+    #[test]
+    fn dont_specialize_call_to_iseq_with_caller_splat_and_required_keyword() {
+        enable_zjit_stats();
+        eval("
+            def foo(*args, k:) = [args, k]
+            def test(args) = foo(*args, k: 40)
+            test([1, 2])
+            test([3, 4])
+        ");
+        assert_snapshot!(hir_string("test"), @"
+        fn test@<compiled>:3:
+        bb1():
+          EntryPoint interpreter
+          v1:BasicObject = LoadSelf
+          v2:CPtr = LoadSP
+          v3:BasicObject = LoadField v2, :args@0x1000
+          IncrCounterPtr
+          Jump bb3(v1, v3)
+        bb2():
+          EntryPoint JIT(0)
+          v7:BasicObject = LoadArg :self@0
+          v8:BasicObject = LoadArg :args@1
+          IncrCounterPtr
+          Jump bb3(v7, v8)
+        bb3(v11:BasicObject, v12:BasicObject):
+          IncrCounter zjit_insn_count
+          IncrCounter zjit_insn_count
+          IncrCounter zjit_insn_count
+          v21:ArrayExact = ToArray v12
+          IncrCounter zjit_insn_count
+          v24:HashExact[VALUE(0x1008)] = Const Value(VALUE(0x1008))
+          IncrCounter zjit_insn_count
           IncrCounter complex_arg_pass_caller_splat
           IncrCounter caller_splat_profile_monomorphic
-          v24:BasicObject = Send v11, :foo, v21 # SendFallbackReason: Complex argument passing
+          IncrCounter complex_arg_pass_caller_kw_splat
+          v27:BasicObject = Send v11, :foo, v21, v24 # SendFallbackReason: Complex argument passing
+          IncrCounter zjit_insn_count
+          CheckInterrupts
+          Return v27
+        ");
+    }
+
+    #[test]
+    fn specialize_call_to_iseq_with_caller_splat_and_block_literal() {
+        eval("
+            def foo(*args) = yield args.length
+            def test(args) = foo(*args) { |n| n + 4 }
+            test([1, 2, 3])
+            test([4, 5, 6])
+        ");
+        assert_snapshot!(hir_string("test"), @"
+        fn test@<compiled>:3:
+        bb1():
+          EntryPoint interpreter
+          v1:BasicObject = LoadSelf
+          v2:CPtr = LoadSP
+          v3:BasicObject = LoadField v2, :args@0x1000
+          Jump bb3(v1, v3)
+        bb2():
+          EntryPoint JIT(0)
+          v6:BasicObject = LoadArg :self@0
+          v7:BasicObject = LoadArg :args@1
+          Jump bb3(v6, v7)
+        bb3(v9:BasicObject, v10:BasicObject):
+          v16:ArrayExact = ToArray v10
+          v26:CInt64 = ArrayLength v16
+          v27:CInt64[3] = GuardBitEquals v26, CInt64(3) recompile
+          v28:CInt64 = CCall v16, :rb_jit_ruby2_keywords_splat_p@0x1001
+          v29:CInt64[0] = GuardBitEquals v28, CInt64(0)
+          PatchPoint MethodRedefined(Object@0x1008, foo@0x1010, cme:0x1018)
+          v31:ObjectSubclass[class_exact*:Object@VALUE(0x1008)] = GuardType v9, ObjectSubclass[class_exact*:Object@VALUE(0x1008)] recompile
+          v32:CInt64[0] = Const CInt64(0)
+          v33:BasicObject = ArrayAref v16, v32
+          v34:CInt64[1] = Const CInt64(1)
+          v35:BasicObject = ArrayAref v16, v34
+          v36:CInt64[2] = Const CInt64(2)
+          v37:BasicObject = ArrayAref v16, v36
+          v38:ArrayExact = NewArray v33, v35, v37
+          PushInlineFrame :foo, v31 (0x1040), num_args=1
+          PatchPoint NoSingletonClass(Array@0x1060)
+          PatchPoint MethodRedefined(Array@0x1060, length@0x1068, cme:0x1070)
+          v68:CInt64 = ArrayLength v38
+          v69:Fixnum = BoxFixnum v68
+          v51:CPtr = GetEP 0
+          v52:CInt64 = LoadField v51, :VM_ENV_DATA_INDEX_SPECVAL@0x1098
+          v53:CInt64[-4] = Const CInt64(-4)
+          v54:CInt64 = IntAnd v52, v53
+          v55:BasicObject = InvokeBlockIseqDirect (0x10a0), v54, v69
+          CheckInterrupts
+          PopInlineFrame
+          PatchPoint NoEPEscape(test)
+          Return v55
+        ");
+    }
+
+    #[test]
+    fn dont_specialize_call_to_iseq_with_monomorphic_caller_splat_argc_mismatch() {
+        enable_zjit_stats();
+        eval("
+            def foo(a, b) = [a, b]
+            def test(args) = foo(*args)
+            test([1]) rescue nil
+            test([2]) rescue nil
+        ");
+        assert_snapshot!(hir_string("test"), @"
+        fn test@<compiled>:3:
+        bb1():
+          EntryPoint interpreter
+          v1:BasicObject = LoadSelf
+          v2:CPtr = LoadSP
+          v3:BasicObject = LoadField v2, :args@0x1000
+          IncrCounterPtr
+          Jump bb3(v1, v3)
+        bb2():
+          EntryPoint JIT(0)
+          v7:BasicObject = LoadArg :self@0
+          v8:BasicObject = LoadArg :args@1
+          IncrCounterPtr
+          Jump bb3(v7, v8)
+        bb3(v11:BasicObject, v12:BasicObject):
+          IncrCounter zjit_insn_count
+          IncrCounter zjit_insn_count
+          IncrCounter zjit_insn_count
+          v21:ArrayExact = ToArray v12
+          IncrCounter zjit_insn_count
+          IncrCounter caller_splat_profile_monomorphic
+          IncrCounter send_direct_fallback_context_send
+          v24:BasicObject = Send v11, :foo, v21 # SendFallbackReason: Argument count does not match parameter count
           IncrCounter zjit_insn_count
           CheckInterrupts
           Return v24
@@ -14755,12 +15524,164 @@ mod hir_opt_tests {
           IncrCounter zjit_insn_count
           v21:ArrayExact = ToArray v12
           IncrCounter zjit_insn_count
-          IncrCounter complex_arg_pass_caller_splat
           IncrCounter caller_splat_profile_polymorphic
+          IncrCounter complex_arg_pass_caller_splat
           v24:BasicObject = Send v11, :foo, v21 # SendFallbackReason: Complex argument passing
           IncrCounter zjit_insn_count
           CheckInterrupts
           Return v24
+        ");
+    }
+
+    #[test]
+    fn dont_repeat_caller_splat_length_guard_for_skewed_polymorphic_profile() {
+        enable_zjit_stats();
+        set_call_threshold(5);
+        set_max_versions(4);
+        // Profile length 1 on calls 1-4, then compile its monomorphic guard on call 5.
+        eval("
+            def foo(*args) = args
+            def capture(*args) = args
+            ruby2_keywords(:capture)
+            def test(args) = foo(*args)
+            5.times { test([1]) }
+        ");
+
+        // Record a less frequent second length through the recompiling length guard.
+        eval("test([1, 2])");
+
+        // Finish the profile window with the first length. These calls exit through
+        // the non-recompiling ruby2_keywords guard, so the version remains active.
+        eval("4.times { test(capture(k: 1)) }");
+
+        // With the profile window complete, the next length mismatch invalidates
+        // the monomorphic version for recompilation.
+        eval("test([1, 2])");
+
+        // The next version must keep the dynamic Send because the accumulated
+        // length profile is skewed polymorphic rather than monomorphic.
+        assert_snapshot!(hir_string("test"), @"
+        fn test@<compiled>:5:
+        bb1():
+          EntryPoint interpreter
+          v1:BasicObject = LoadSelf
+          v2:CPtr = LoadSP
+          v3:BasicObject = LoadField v2, :args@0x1000
+          IncrCounterPtr
+          Jump bb3(v1, v3)
+        bb2():
+          EntryPoint JIT(0)
+          v7:BasicObject = LoadArg :self@0
+          v8:BasicObject = LoadArg :args@1
+          IncrCounterPtr
+          Jump bb3(v7, v8)
+        bb3(v11:BasicObject, v12:BasicObject):
+          IncrCounter zjit_insn_count
+          IncrCounter zjit_insn_count
+          IncrCounter zjit_insn_count
+          v21:ArrayExact = ToArray v12
+          IncrCounter zjit_insn_count
+          IncrCounter caller_splat_profile_skewed_polymorphic
+          IncrCounter complex_arg_pass_caller_splat
+          v24:BasicObject = Send v11, :foo, v21 # SendFallbackReason: Complex argument passing
+          IncrCounter zjit_insn_count
+          CheckInterrupts
+          Return v24
+        ");
+    }
+
+    #[test]
+    fn dont_specialize_call_to_iseq_with_caller_splat_on_final_version() {
+        enable_zjit_stats();
+        set_max_versions(2);
+        eval("
+            def foo(*args) = args
+            def test(args) = foo(*args)
+            test([1]); test([1])
+        ");
+
+        // Trigger the length guard enough times to recompile under the
+        // no-side-exits policy.
+        eval("50.times { test([1, 2]) }");
+        assert_snapshot!(hir_string("test"), @"
+        fn test@<compiled>:3:
+        bb1():
+          EntryPoint interpreter
+          v1:BasicObject = LoadSelf
+          v2:CPtr = LoadSP
+          v3:BasicObject = LoadField v2, :args@0x1000
+          IncrCounterPtr
+          Jump bb3(v1, v3)
+        bb2():
+          EntryPoint JIT(0)
+          v7:BasicObject = LoadArg :self@0
+          v8:BasicObject = LoadArg :args@1
+          IncrCounterPtr
+          Jump bb3(v7, v8)
+        bb3(v11:BasicObject, v12:BasicObject):
+          IncrCounter zjit_insn_count
+          IncrCounter zjit_insn_count
+          IncrCounter zjit_insn_count
+          v21:ArrayExact = ToArray v12
+          IncrCounter zjit_insn_count
+          IncrCounter caller_splat_profile_polymorphic
+          IncrCounter complex_arg_pass_caller_splat
+          v24:BasicObject = Send v11, :foo, v21 # SendFallbackReason: Complex argument passing
+          IncrCounter zjit_insn_count
+          CheckInterrupts
+          Return v24
+        ");
+    }
+
+    #[test]
+    fn specialize_call_to_iseq_with_caller_splat_result_used_by_hash_aset() {
+        // Hash#[]= returns its value argument from its CFunc inline. Ensure it can
+        // consume the guarded caller-splat result in the same specialization pass.
+        eval("
+            def target(value) = value
+            def test(args)
+              hash = {}
+              hash[:value] = target(*args)
+            end
+            test([1])
+            test([2])
+        ");
+        assert_snapshot!(hir_string("test"), @"
+        fn test@<compiled>:4:
+        bb1():
+          EntryPoint interpreter
+          v1:BasicObject = LoadSelf
+          v2:CPtr = LoadSP
+          v3:BasicObject = LoadField v2, :args@0x1000
+          Jump bb3(v1, v3)
+        bb2():
+          EntryPoint JIT(0)
+          v7:BasicObject = LoadArg :self@0
+          v8:BasicObject = LoadArg :args@1
+          Jump bb3(v7, v8)
+        bb3(v11:BasicObject, v12:BasicObject):
+          v72:NilClass = Const Value(nil)
+          v17:HashExact = NewHash
+          PatchPoint NoEPEscape(test)
+          v23:NilClass = Const Value(nil)
+          v26:StaticSymbol[:value] = Const Value(VALUE(0x1008))
+          v30:ArrayExact = ToArray v12
+          v43:CInt64 = ArrayLength v30
+          v44:CInt64[1] = GuardBitEquals v43, CInt64(1) recompile
+          v45:CInt64 = CCall v30, :rb_jit_ruby2_keywords_splat_p@0x1010
+          v46:CInt64[0] = GuardBitEquals v45, CInt64(0)
+          PatchPoint MethodRedefined(Object@0x1018, target@0x1020, cme:0x1028)
+          v48:ObjectSubclass[class_exact*:Object@VALUE(0x1018)] = GuardType v11, ObjectSubclass[class_exact*:Object@VALUE(0x1018)] recompile
+          v49:CInt64[0] = Const CInt64(0)
+          v50:BasicObject = ArrayAref v30, v49
+          PushInlineFrame :target, v48 (0x1050), num_args=1
+          CheckInterrupts
+          PopInlineFrame
+          PatchPoint NoSingletonClass(Hash@0x1070)
+          PatchPoint MethodRedefined(Hash@0x1070, []=@0x1078, cme:0x1080)
+          HashAset v17, v26, v50
+          CheckInterrupts
+          Return v50
         ");
     }
 
@@ -15890,9 +16811,56 @@ mod hir_opt_tests {
           PatchPoint NoSingletonClass(String@0x1010)
           PatchPoint MethodRedefined(String@0x1010, is_a?@0x1011, cme:0x1018)
           v27:StringExact = GuardType v10, StringExact recompile
-          v28:BoolExact = IsA v27, v16
+          v29:TrueClass = Const Value(true)
           CheckInterrupts
-          Return v28
+          Return v29
+        ");
+    }
+
+    #[test]
+    fn test_specialize_is_a_class_polymorphic() {
+        set_call_threshold(4);
+        eval(r#"
+            def test(o) = o.is_a?(String)
+            test("asdf")
+            test(4)
+        "#);
+        assert_snapshot!(hir_string("test"), @"
+        fn test@<compiled>:2:
+        bb1():
+          EntryPoint interpreter
+          v1:BasicObject = LoadSelf
+          v2:CPtr = LoadSP
+          v3:BasicObject = LoadField v2, :o@0x1000
+          Jump bb3(v1, v3)
+        bb2():
+          EntryPoint JIT(0)
+          v6:BasicObject = LoadArg :self@0
+          v7:BasicObject = LoadArg :o@1
+          Jump bb3(v6, v7)
+        bb3(v9:BasicObject, v10:BasicObject):
+          PatchPoint StableConstantNames(0x1008, String)
+          v16:ClassSubclass[String@0x1010] = Const Value(VALUE(0x1010))
+          v19:CBool = HasType v10, Fixnum
+          CondBranch v19, bb5(), bb6()
+        bb5():
+          PatchPoint MethodRedefined(Integer@0x1018, is_a?@0x1020, cme:0x1028)
+          v45:FalseClass = Const Value(false)
+          Jump bb4(v45)
+        bb6():
+          v25:CBool = HasType v10, StringExact
+          CondBranch v25, bb7(), bb8()
+        bb7():
+          PatchPoint NoSingletonClass(String@0x1010)
+          PatchPoint MethodRedefined(String@0x1010, is_a?@0x1020, cme:0x1028)
+          v46:TrueClass = Const Value(true)
+          Jump bb4(v46)
+        bb8():
+          v31:BasicObject = Send v10, :is_a?, v16 # SendFallbackReason: Send: polymorphic call site
+          Jump bb4(v31)
+        bb4(v18:BasicObject):
+          CheckInterrupts
+          Return v18
         ");
     }
 
@@ -16019,9 +16987,9 @@ mod hir_opt_tests {
           PatchPoint NoSingletonClass(String@0x1010)
           PatchPoint MethodRedefined(String@0x1010, kind_of?@0x1011, cme:0x1018)
           v27:StringExact = GuardType v10, StringExact recompile
-          v28:BoolExact = IsA v27, v16
+          v29:TrueClass = Const Value(true)
           CheckInterrupts
-          Return v28
+          Return v29
         ");
     }
 
@@ -16141,6 +17109,38 @@ mod hir_opt_tests {
           v25:FalseClass = Const Value(false)
           CheckInterrupts
           Return v25
+        ");
+    }
+
+    #[test]
+    fn test_fold_is_a_user_class_with_profiled_fixnum_to_false() {
+        eval(r#"
+            class C; end
+            def test(o) = o.is_a?(C)
+            test(5)
+            test(5)
+        "#);
+        assert_snapshot!(hir_string("test"), @"
+        fn test@<compiled>:3:
+        bb1():
+          EntryPoint interpreter
+          v1:BasicObject = LoadSelf
+          v2:CPtr = LoadSP
+          v3:BasicObject = LoadField v2, :o@0x1000
+          Jump bb3(v1, v3)
+        bb2():
+          EntryPoint JIT(0)
+          v6:BasicObject = LoadArg :self@0
+          v7:BasicObject = LoadArg :o@1
+          Jump bb3(v6, v7)
+        bb3(v9:BasicObject, v10:BasicObject):
+          PatchPoint StableConstantNames(0x1008, C)
+          v16:ClassSubclass[C@0x1010] = Const Value(VALUE(0x1010))
+          PatchPoint MethodRedefined(Integer@0x1018, is_a?@0x1020, cme:0x1028)
+          v26:Fixnum = GuardType v10, Fixnum recompile
+          v28:FalseClass = Const Value(false)
+          CheckInterrupts
+          Return v28
         ");
     }
 
@@ -16280,9 +17280,139 @@ mod hir_opt_tests {
           v4:BasicObject = LoadArg :self@0
           Jump bb3(v4)
         bb3(v6:BasicObject):
-          v11:BasicObject = Send v6, :forwardable # SendFallbackReason: Complex argument passing
+          PatchPoint MethodRedefined(Object@0x1000, forwardable@0x1008, cme:0x1010)
+          v18:ObjectSubclass[class_exact*:Object@VALUE(0x1000)] = GuardType v6, ObjectSubclass[class_exact*:Object@VALUE(0x1000)] recompile
+          v19:BasicObject = SendDirect v18, 0x0, :forwardable (0x1038)
           CheckInterrupts
-          Return v11
+          Return v19
+        ");
+    }
+
+    #[test]
+    fn call_method_forwardable_param_with_args() {
+        eval("
+           def target(a, b, k:) = [a, b, k]
+           def forwardable(...) = target(...)
+           def call_forwardable = forwardable(1, 2, k: 3)
+           call_forwardable
+        ");
+        assert_snapshot!(hir_string("call_forwardable"), @"
+        fn call_forwardable@<compiled>:4:
+        bb1():
+          EntryPoint interpreter
+          v1:BasicObject = LoadSelf
+          Jump bb3(v1)
+        bb2():
+          EntryPoint JIT(0)
+          v4:BasicObject = LoadArg :self@0
+          Jump bb3(v4)
+        bb3(v6:BasicObject):
+          v11:Fixnum[1] = Const Value(1)
+          v13:Fixnum[2] = Const Value(2)
+          v15:Fixnum[3] = Const Value(3)
+          PatchPoint MethodRedefined(Object@0x1000, forwardable@0x1008, cme:0x1010)
+          v24:ObjectSubclass[class_exact*:Object@VALUE(0x1000)] = GuardType v6, ObjectSubclass[class_exact*:Object@VALUE(0x1000)] recompile
+          v25:BasicObject = SendDirect v24, 0x0, :forwardable (0x1038), v11, v13, v15
+          CheckInterrupts
+          Return v25
+        ");
+    }
+
+    // A literal block goes through a different path than `&block`: it stays a direct send,
+    // with the blockiseq (the second SendDirect operand, 0x0 without a block) passed along.
+    #[test]
+    fn call_method_forwardable_param_with_block_literal() {
+        eval("
+           def target(a) = yield(a)
+           def forwardable(...) = target(...)
+           def call_forwardable = forwardable(1) { |v| v }
+           call_forwardable
+        ");
+        assert_snapshot!(hir_string("call_forwardable"), @"
+        fn call_forwardable@<compiled>:4:
+        bb1():
+          EntryPoint interpreter
+          v1:BasicObject = LoadSelf
+          Jump bb3(v1)
+        bb2():
+          EntryPoint JIT(0)
+          v4:BasicObject = LoadArg :self@0
+          Jump bb3(v4)
+        bb3(v6:BasicObject):
+          v11:Fixnum[1] = Const Value(1)
+          PatchPoint MethodRedefined(Object@0x1000, forwardable@0x1008, cme:0x1010)
+          v20:ObjectSubclass[class_exact*:Object@VALUE(0x1000)] = GuardType v6, ObjectSubclass[class_exact*:Object@VALUE(0x1000)] recompile
+          v21:BasicObject = SendDirect v20, 0x1038, :forwardable (0x1058), v11
+          CheckInterrupts
+          Return v21
+        ");
+    }
+
+    #[test]
+    fn call_method_forwardable_param_with_splat() {
+        eval("
+           def forwardable(...) = itself(...)
+           def call_forwardable(args) = forwardable(*args)
+           call_forwardable([])
+        ");
+        assert_snapshot!(hir_string("call_forwardable"), @"
+        fn call_forwardable@<compiled>:3:
+        bb1():
+          EntryPoint interpreter
+          v1:BasicObject = LoadSelf
+          v2:CPtr = LoadSP
+          v3:BasicObject = LoadField v2, :args@0x1000
+          Jump bb3(v1, v3)
+        bb2():
+          EntryPoint JIT(0)
+          v6:BasicObject = LoadArg :self@0
+          v7:BasicObject = LoadArg :args@1
+          Jump bb3(v6, v7)
+        bb3(v9:BasicObject, v10:BasicObject):
+          v16:ArrayExact = ToArray v10
+          v18:BasicObject = Send v9, :forwardable, v16 # SendFallbackReason: Complex argument passing
+          CheckInterrupts
+          Return v18
+        ");
+    }
+
+    #[test]
+    fn call_super_to_forwardable_param() {
+        eval("
+           class SuperFwdBase
+             def run(...) = fin(...)
+             def fin(a, b) = [a, b]
+           end
+           class SuperFwdChild < SuperFwdBase
+             def run(a, b) = super(a, b)
+           end
+           SuperFwdChild.new.run(1, 2)
+        ");
+        assert_snapshot!(hir_string_proc("SuperFwdChild.instance_method(:run)"), @"
+        fn run@<compiled>:7:
+        bb1():
+          EntryPoint interpreter
+          v1:BasicObject = LoadSelf
+          v2:CPtr = LoadSP
+          v3:BasicObject = LoadField v2, :a@0x1000
+          v4:BasicObject = LoadField v2, :b@0x1001
+          Jump bb3(v1, v3, v4)
+        bb2():
+          EntryPoint JIT(0)
+          v7:BasicObject = LoadArg :self@0
+          v8:BasicObject = LoadArg :a@1
+          v9:BasicObject = LoadArg :b@2
+          Jump bb3(v7, v8, v9)
+        bb3(v11:BasicObject, v12:BasicObject, v13:BasicObject):
+          PatchPoint MethodRedefined(SuperFwdBase@0x1008, run@0x1010, cme:0x1018)
+          v27:CPtr = GetEP 0
+          v28:RubyValue = LoadField v27, :VM_ENV_DATA_INDEX_ME_CREF@0x1040
+          v29:CallableMethodEntry[VALUE(0x1048)] = GuardBitEquals v28, Value(VALUE(0x1048))
+          v30:RubyValue = LoadField v27, :VM_ENV_DATA_INDEX_SPECVAL@0x1050
+          v31:FalseClass = GuardBitEquals v30, Value(false)
+          v32:BasicObject = SendDirect v11, 0x0, :run (0x1058), v12, v13
+          CheckInterrupts
+          Return v32
         ");
     }
 
@@ -20132,7 +21262,10 @@ mod hir_opt_tests {
 
     #[test]
     fn test_trigger_guard_type_recompilation() {
-        set_max_versions(2);
+        // The first call transitions C's shape by defining @a, so the setivar shape
+        // guard misses once and already spends a version during the Fixnum phase.
+        // Leave room for one more version so the Float phase can recompile.
+        set_max_versions(3);
         set_inline_threshold(0);
         eval("
             class C
@@ -20237,7 +21370,7 @@ mod hir_opt_tests {
           v8:BasicObject = LoadArg :x@1
           Jump bb3(v7, v8)
         bb3(v11:HeapBasicObject, v12:BasicObject):
-          v90:NilClass = Const Value(nil)
+          v94:NilClass = Const Value(nil)
           v17:Fixnum[1] = Const Value(1)
           PatchPoint SingleRactorMode
           v21:CShape = LoadField v11, :shape_id@0x1001
@@ -20278,9 +21411,11 @@ mod hir_opt_tests {
           v89:Float = FloatAdd v57, v44
           Jump bb9(v89)
         bb13():
-          v60:BasicObject = Send v12, :+, v44 # SendFallbackReason: Send: polymorphic call site
-          Jump bb9(v60)
-        bb9(v47:BasicObject):
+          PatchPoint MethodRedefined(Integer@0x1008, +@0x1010, cme:0x1018)
+          v92:Fixnum = GuardType v12, Fixnum recompile
+          v93:Fixnum = FixnumAdd v92, v44
+          Jump bb9(v93)
+        bb9(v47:Float|Fixnum):
           PatchPoint SingleRactorMode
           v69:CShape = LoadField v11, :shape_id@0x1001
           v70:CShape[0x1002] = Const CShape(0x1002)

@@ -6,11 +6,11 @@ use std::mem::take;
 use std::rc::Rc;
 use crate::bitset::BitSet;
 use crate::codegen::{perf_symbol_range_start, perf_symbol_range_end, register_with_perf};
-use crate::cruby::{IseqPtr, RUBY_OFFSET_CFP_ISEQ, RUBY_OFFSET_CFP_JIT_RETURN, RUBY_OFFSET_CFP_PC, RUBY_OFFSET_CFP_SP, SIZEOF_VALUE_I32, VALUE, ZJIT_STACK_MAP_BASE_PTR_INDEX_MASK, ZJIT_STACK_MAP_BASE_PTR_SIZE_SHIFT, ZJIT_STACK_MAP_BASE_PTR_TAG, ZJIT_STACK_MAP_SHIFT, ZJIT_STACK_MAP_SKIP_TAG, ZJIT_STACK_MAP_VREG_TAG, vm_stack_canary, YarvInsnIdx, zjit_jit_frame, local_size_and_idx_to_ep_offset};
+use crate::cruby::{IseqPtr, RUBY_OFFSET_CFP_ISEQ, RUBY_OFFSET_CFP_JIT_RETURN, RUBY_OFFSET_CFP_PC, RUBY_OFFSET_CFP_SP, SIZEOF_VALUE_I32, VALUE, ZJIT_STACK_MAP_BASE_PTR_INDEX_MASK, ZJIT_STACK_MAP_BASE_PTR_SIZE_SHIFT, ZJIT_STACK_MAP_BASE_PTR_TAG, ZJIT_STACK_MAP_SHIFT, ZJIT_STACK_MAP_SKIP_TAG, ZJIT_STACK_MAP_VREG_TAG, vm_stack_canary, zjit_jit_frame, local_size_and_idx_to_ep_offset};
 use crate::hir::{Invariant, SideExitReason};
 use crate::hir;
 use crate::options::{TraceExits, PerfMap, get_option};
-use crate::payload::{IseqVersionRef, get_or_create_iseq_payload};
+use crate::payload::IseqVersionRef;
 use crate::stats::{exit_counter_ptr, exit_counter_ptr_for_opcode, side_exit_counter, CompileError};
 use crate::virtualmem::CodePtr;
 use crate::asm::{CodeBlock, Label};
@@ -628,8 +628,7 @@ pub struct SideExit {
     /// side exit. The current frame's stack and locals are still handled by
     /// `stack` and `locals` above.
     pub stack_map: Option<StackMap>,
-    /// If set, the side exit will profile the current instruction and invalidate
-    /// the compiled ISEQ for recompilation.
+    /// If set, the side exit will invalidate the compiled ISEQ for recompilation.
     pub recompile: Option<SideExitRecompile>,
 }
 
@@ -639,11 +638,6 @@ pub struct SideExitRecompile {
     /// The compiled unit whose version must be invalidated to force a recompile. For inlined
     /// methods, this will be the outer function it was inlined into.
     pub compiled_iseq: Opnd,
-    /// The exiting frame's ISEQ, which owns the profile entry for `insn_idx`. For
-    /// an exit out of inlined code this is the inlined callee, not the compiled unit.
-    pub frame_iseq: Opnd,
-    /// The exiting frame's instruction index within `frame_iseq`.
-    pub insn_idx: u32,
 }
 
 /// Payload of `Target::SideExit`, boxed to keep `Target` (and every `Insn`
@@ -1483,13 +1477,6 @@ impl Interval {
 
     pub fn ends_before(&self, pos: usize) -> bool {
         self.end() <= pos
-    }
-
-    /// Check if the interval is alive at position
-    /// Panics if the range is not set
-    pub fn survives(&self, position: usize) -> bool {
-        assert!(self.ranges.len() > 0, "survives called on interval with no range");
-        self.ranges.iter().any(|range| range.from < position && position < range.to)
     }
 
     /// Returns true if position falls inside one of the ranges in this
@@ -2703,19 +2690,28 @@ impl Assembler
                         HashSet::default()
                     };
 
-                    // Find survivors: intervals that survive this Call instruction
-                    // We need to preserve the "surviving" registers past the ccall,
-                    // so we're going to push them all on the stack, then pop
-                    // after we make the ccall
+                    // Find survivors: intervals that are live across this Call
+                    // instruction. We need to preserve the "surviving" registers
+                    // past the ccall, so we're going to push them all on the
+                    // stack, then pop after we make the ccall
+                    let out_vreg_id = out.is_vreg().then(|| out.vreg_idx());
+                    debug_assert!(
+                        out_vreg_id.is_none_or(|id| !intervals[id].has_bounds() || intervals[id].born_at(insn_number)),
+                        "a CCall's output interval must start at the CCall"
+                    );
                     let survivors: Vec<VRegId> = intervals.iter()
                         .filter(|interval| {
                             // We need to spill register intervals on this CCall in two cases:
-                            // 1) The VReg is referenced in an instruction after the CCall
-                            let survives_call = interval.has_bounds() && interval.survives(insn_number);
+                            // 1) The VReg is live across the CCall. The VReg this CCall
+                            //    defines is not one of them: its range starts here, so it
+                            //    holds no value yet and there is nothing to preserve.
+                            let live_across_call = Some(interval.vreg_id) != out_vreg_id
+                                && interval.covers(insn_number);
+
                             // 2) The VReg is referenced by the stack map for the CCall
                             let stack_map_reg = stack_vreg_ids.contains(&interval.vreg_id);
                             let is_register = interval.assigned.get().and_then(|alloc| alloc.alloc_pool_index(alloc_regs)).is_some();
-                            is_register && (survives_call || stack_map_reg)
+                            is_register && (live_across_call || stack_map_reg)
                         })
                         .map(|interval| interval.vreg_id)
                         .collect();
@@ -3163,15 +3159,9 @@ impl Assembler
 
         fn compile_exit_recompile(asm: &mut Assembler, exit: &SideExit) {
             if let Some(recompile) = &exit.recompile {
-                let payload = get_or_create_iseq_payload(exit.iseq);
-                payload.reset_profiles_remaining(recompile.insn_idx as YarvInsnIdx);
                 use crate::codegen::exit_recompile;
-                asm_comment!(asm, "profile and maybe recompile");
-                asm_ccall!(asm, exit_recompile,
-                    recompile.compiled_iseq,
-                    recompile.frame_iseq,
-                    recompile.insn_idx.into()
-                );
+                asm_comment!(asm, "invalidate for recompilation");
+                asm_ccall!(asm, exit_recompile, recompile.compiled_iseq);
             }
         }
 
@@ -3242,7 +3232,7 @@ impl Assembler
             self.pos_marker(move |start_pos, cb| {
                 let end_pos = cb.get_write_ptr();
                 let size = end_pos.as_offset() - start_pos.as_offset();
-                crate::stats::incr_counter_by(crate::stats::Counter::side_exit_size, size as u64);
+                crate::stats::incr_counter_by(crate::stats::Counter::side_exit_size_bytes, size as u64);
             });
         }
 
@@ -4778,12 +4768,12 @@ mod tests {
         assert_eq!(interval.end(), 25);
 
         // The vreg is not live inside the hole ...
-        assert!(!interval.survives(10));
-        assert!(!interval.survives(15));
+        assert!(!interval.covers(10));
+        assert!(!interval.covers(15));
         // ... but the interval is not over, so it must keep its register.
         assert!(interval.end() > 15);
         // ... and it is live again on the far side.
-        assert!(interval.survives(22));
+        assert!(interval.covers(22));
 
         // A range that abuts the last one merges into it.
         interval.add_range(25, 30);
@@ -4809,15 +4799,15 @@ mod tests {
     }
 
     #[test]
-    fn test_interval_survives() {
+    fn test_interval_covers() {
         let mut interval = Interval::new(VRegId(1));
         interval.add_range(3, 10);
 
-        assert!(!interval.survives(2));  // Before range
-        assert!(!interval.survives(3));  // At start (exclusive)
-        assert!(interval.survives(5));   // Inside range
-        assert!(!interval.survives(10)); // At end (exclusive)
-        assert!(!interval.survives(11)); // After range
+        assert!(!interval.covers(2));  // Before range
+        assert!(interval.covers(3));   // At start (inclusive: the def position)
+        assert!(interval.covers(5));   // Inside range
+        assert!(!interval.covers(10)); // At end (exclusive)
+        assert!(!interval.covers(11)); // After range
     }
 
     #[test]
@@ -4829,7 +4819,6 @@ mod tests {
         // so position 11 belongs to no instruction.
         interval.set_from(10);
         assert_eq!(interval.ranges, vec![LiveRange { from: 10, to: 11 }]);
-        assert!(!interval.survives(10));
         assert!(interval.is_dead());
 
         // With existing range, updates start but keeps end
@@ -4861,13 +4850,6 @@ mod tests {
     fn test_interval_add_range_invalid() {
         let mut interval = Interval::new(VRegId(1));
         interval.add_range(10, 5);
-    }
-
-    #[test]
-    #[should_panic(expected = "survives called on interval with no range")]
-    fn test_interval_survives_panics_without_range() {
-        let interval = Interval::new(VRegId(1));
-        interval.survives(5);
     }
 
     #[test]
@@ -4906,7 +4888,7 @@ mod tests {
         ]);
         assert_eq!(intervals[r12_idx].start(), 20);
         assert_eq!(intervals[r12_idx].end(), 38);
-        assert!(!intervals[r12_idx].survives(32));
+        assert!(!intervals[r12_idx].covers(32));
 
         assert_eq!(intervals[r13_idx].ranges, vec![LiveRange { from: 20, to: 32 }]);
 
