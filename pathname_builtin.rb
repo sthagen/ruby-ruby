@@ -1776,11 +1776,11 @@ class Pathname    # * File *
   # at the path stored in `self`:
   #
   # ```ruby
-  # file_pn = Pathname('README.md')
-  # link_pn = Pathname('foo')
+  # file_pn = Pathname('doc/maintainers.md')
+  # link_pn = Pathname('/tmp/link')
   # link_pn.make_symlink(file_pn)
-  # link_pn.readlink # => #<Pathname:README.md>
-  # link_pn.unlink   # Clean up.
+  # link_pn.readlink # => #<Pathname:doc/maintainers.md>
+  # link_pn.delete   # Clean up.
   # ```
   #
   # Raises Errno::EINVAL if the path in `self` is not the path to a symbolic link.
@@ -1914,9 +1914,10 @@ class Pathname    # * File *
   # :markup: markdown
   #
   # call-seq:
-  #   make_symlink(path) -> 0
+  #   make_symlink(target_path) -> 0
   #
-  # Creates a symbolic link at the path in `self` to the entry at `path`:
+  # Creates a [symbolic link](rdoc-ref:file/symbolic_links.md)
+  # at the path in `self` to the entry at `target_path`:
   #
   # ```ruby
   # # Create Pathnames.
@@ -1928,6 +1929,9 @@ class Pathname    # * File *
   # file_pn.read == link_pn.read             # => true
   # link_pn.delete                           # Clean up.
   # ```
+  #
+  # If the entry at `target_path` is itself a symlink, that link is _not_ followed;
+  # thus the created symlink always points to `target_path`.
   #
   # See also: #read, #readlink, #symlink?.
   def make_symlink(old) File.symlink(old, @path) end
@@ -2475,14 +2479,14 @@ class Pathname    # * FileTest *
   # call-seq:
   #   pipe? -> true or false
   #
-  # Returns whether entry at the path in `self` is a pipe:
+  # Returns whether the entry at the path in `self` is a pipe:
   #
   # ```ruby
+  # Pathname('.').pipe? # => false
   # path = '/tmp/foo'
   # File.mkfifo(path)
   # pn = Pathname(path) # => #<Pathname:/tmp/foo>
   # pn.pipe?            # => true
-  # Pathname('.').pipe? # => false
   # pn.delete           # Clean up.
   # ```
   #
@@ -2523,11 +2527,11 @@ class Pathname    # * FileTest *
   # pn = Pathname('doc/t.tmp')
   # pn.write('foo')
   # pn.owned?               # => true
-  # pn.delete
+  # pn.delete               # Clean up.
   # pn = Pathname('doc/tmp')
   # pn.mkdir
   # pn.owned?               # => true
-  # pn.rmdir
+  # pn.rmdir                # Clean up.
   # Pathname('/etc').owned? # => false
   # ```
   #
@@ -2539,7 +2543,8 @@ class Pathname    # * FileTest *
   #   readable? -> true or false
   #
   # Returns whether the entry at the path in `self`
-  # is readable by the owner and group of the current process:
+  # exists and is readable by the owner and group of the current process;
+  # see [Permissions](rdoc-ref:file/filesystem_modes.md@Permissions):
   #
   # ```ruby
   # pn = Pathname('/tmp/secret.txt')

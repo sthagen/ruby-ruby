@@ -650,11 +650,6 @@ pub enum SideExitReason {
     PatchPoint(Invariant),
     CalleeSideExit,
     Interrupt,
-    BlockParamProxyNotIseqOrIfunc,
-    BlockParamProxyNotNil,
-    BlockParamProxyNotProc,
-    BlockParamProxyFallbackMiss,
-    BlockParamProxyProfileNotCovered,
     InvokeBlockHandlerNotIseq,
     InvokeBlockIseqChanged,
     BlockParamWbRequired,
@@ -680,7 +675,7 @@ pub enum SideExitReason {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Recompile;
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum MethodType {
     Iseq,
     Cfunc,
@@ -717,7 +712,7 @@ impl From<u32> for MethodType {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum OptimizedMethodType {
     Send,
     Call,
@@ -779,7 +774,7 @@ pub enum ReceiverTypeResolution {
 }
 
 /// Reason why a send-ish instruction cannot be optimized from a fallback instruction
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum SendFallbackReason {
     SendCfuncNotVariadic,
     SendNotOptimizedMethodTypeOptimized(OptimizedMethodType),
@@ -1132,6 +1127,8 @@ pub enum Insn {
     IsBlockParamModified { flags: InsnId },
     /// Get the block parameter as a Proc.
     GetBlockParam { level: u32, ep_offset: u32, state: InsnId },
+    /// Get the block parameter, which is known to be a symbol, as a Proc.
+    SymToProc { level: u32, ep_offset: u32, state: InsnId },
     /// Set a local variable in a higher scope or the heap
     SetLocal { level: u32, ep_offset: u32, val: InsnId, state: InsnId },
     GetSpecialSymbol { symbol_type: SpecialBackrefSymbol, state: InsnId },
@@ -1387,6 +1384,7 @@ macro_rules! for_each_operand_impl {
             | Insn::CheckInterrupts { state }
             | Insn::PutSpecialObject { state, .. }
             | Insn::GetBlockParam { state, .. }
+            | Insn::SymToProc { state, .. }
             | Insn::GetConstantPath { state, .. } => {
                 $visit_one!(*state);
             }
@@ -1832,7 +1830,7 @@ impl Insn {
             Insn::GetEP { .. } => Effect::read_write(abstract_heaps::Memory, abstract_heaps::Empty),
             Insn::LoadSelf { .. } => Effect::read_write(abstract_heaps::Frame, abstract_heaps::Empty),
             Insn::LoadField { .. } => Effect::read_write(abstract_heaps::Memory, abstract_heaps::Empty),
-            Insn::StoreField { .. } => effects::Any,
+            Insn::StoreField { .. } => Effect::read_write(abstract_heaps::Empty, abstract_heaps::Memory),
             // TODO: Refine CheckMatch effects by flag.
             Insn::CheckMatch { .. } => effects::Any,
             // WriteBarrier can write to object flags and mark bits in Allocator memory.
@@ -1845,6 +1843,7 @@ impl Insn {
             Insn::SetClassVar { .. } => effects::Any,
             Insn::IsBlockParamModified { .. } => effects::Empty,
             Insn::GetBlockParam { .. } => effects::Any,
+            Insn::SymToProc { .. } => effects::Any,
             Insn::Snapshot { .. } => effects::Empty,
             Insn::Jump(_) => effects::Any,
             Insn::CondBranch { .. } => effects::Any,
@@ -2352,6 +2351,12 @@ impl<'a> std::fmt::Display for InsnPrinter<'a> {
                     .map_or(String::new(), |x| format!("{x}, "));
                 write!(f, "GetBlockParam {name}l{level}, EP@{ep_offset}")
             },
+            &Insn::SymToProc { level, ep_offset, state, .. } => {
+                let iseq = self.fun.map(|fun| fun.frame_state_iseq(state));
+                let name = get_local_var_name_for_printer(iseq, level, ep_offset)
+                    .map_or(String::new(), |x| format!("{x}, "));
+                write!(f, "SymToProc {name}l{level}, EP@{ep_offset}")
+            },
             Insn::PatchPoint { invariant, .. } => { write!(f, "PatchPoint {}", invariant.print(self.ptr_map)) },
             Insn::GetConstant { klass, id, allow_nil, .. } => {
                 write!(f, "GetConstant {klass}, :{}, {allow_nil}", id.contents_lossy())
@@ -2660,6 +2665,9 @@ pub enum ValidationError {
     DuplicateInstruction(BlockId, InsnId),
     /// The offending instruction, its operand, expected type string, actual type string
     MismatchedOperandType(InsnId, InsnId, String, String),
+    // There is an irreducible loop indicated by the backedge from the first block to the second
+    // block.
+    IrreducibleLoopEdge(BlockId, BlockId),
     MiscValidationError(InsnId, String),
 }
 
@@ -3595,7 +3603,13 @@ impl Function {
             | InvokeSuper { reason, .. }
             | InvokeSuperForward { reason, .. }
             | InvokeBlock { reason, .. }
-            => *reason = dynamic_send_reason,
+            => {
+                // Ignore the case where the instruction is intentionally a fallback for a
+                // polymorphic send. We already know that case is a lost cause.
+                if *reason != SendFallbackReason::SendPolymorphicFallback {
+                    *reason = dynamic_send_reason;
+                }
+            }
             _ => unreachable!("unexpected instruction {} at {insn_id}", self.find(insn_id))
         }
     }
@@ -3774,6 +3788,7 @@ impl Function {
             Insn::AnyToString { .. } => types::StringExact,
             Insn::IsBlockParamModified { .. } => types::CBool,
             Insn::GetBlockParam { .. } => types::BasicObject,
+            Insn::SymToProc { .. } => types::BasicObject,
             // The type of Snapshot doesn't really matter; it's never materialized. It's used only
             // as a reference for FrameState, which we use to generate side-exit code.
             Insn::Snapshot { .. } => types::Any,
@@ -4786,7 +4801,7 @@ impl Function {
                                         // blocks re-profiles the block arg and drops this speculation
                                         // (falling back to a dynamic send) instead of paying the guard
                                         // side exit repeatedly. This matches the receiver GuardType
-                                        // below and the getblockparamproxy BlockParamProxyNotNil guard.
+                                        // below.
                                         self.push_insn(block, Insn::GuardBitEquals {
                                             val: block_arg,
                                             expected: Const::Value(Qnil),
@@ -4925,12 +4940,6 @@ impl Function {
                             let replacement = self.try_inline_send_direct(block, Insn::SendDirect(Box::new(SendDirectData { recv, cd, cme, iseq, args: send_args, kw_bits, jit_entry_idx, state: send_state, block: None })));
                             self.make_equal_to(insn_id, replacement);
                         } else if !has_block && def_type == VM_METHOD_TYPE_IVAR && args.is_empty() {
-                            // Check if we're accessing ivars of a Class or Module object as they require single-ractor mode.
-                            // We omit gen_prepare_non_leaf_call on gen_getivar, so it's unsafe to raise for multi-ractor mode.
-                            if klass.is_metaclass() && !self.assume_single_ractor_mode(block, state) {
-                                self.set_dynamic_send_reason(insn_id, SingleRactorModeRequired);
-                                self.push_insn_id(block, insn_id); continue;
-                            }
                             // Check singleton class assumption first, before emitting other patchpoints
                             if !self.assume_no_singleton_classes(block, klass, state) {
                                 self.set_dynamic_send_reason(insn_id, SingletonClassSeen);
@@ -4957,13 +4966,6 @@ impl Function {
                                 self.make_equal_to(insn_id, getivar);
                             }
                         } else if let (false, VM_METHOD_TYPE_ATTRSET, &[val]) = (has_block, def_type, args.as_slice()) {
-                            // Check if we're accessing ivars of a Class or Module object as they require single-ractor mode.
-                            // We omit gen_prepare_non_leaf_call on gen_getivar, so it's unsafe to raise for multi-ractor mode.
-                            if klass.is_metaclass() && !self.assume_single_ractor_mode(block, state) {
-                                self.set_dynamic_send_reason(insn_id, SingleRactorModeRequired);
-                                self.push_insn_id(block, insn_id); continue;
-                            }
-
                             self.push_insn(block, Insn::PatchPoint { invariant: Invariant::MethodRedefined { klass, method: mid, cme }, state });
                             let id = unsafe { get_cme_def_body_attr_id(cme) };
                             if let Some(profiled_type) = profiled_type {
@@ -5999,8 +6001,7 @@ impl Function {
     }
 
     fn load_ivar_c_call(&mut self, block: BlockId, recv: InsnId, ivar_index: attr_index_t) -> InsnId {
-        // NOTE: it's fine to use rb_ivar_get_at_no_ractor_check because
-        // getinstancevariable does assume_single_ractor_mode()
+        // rb_ivar_get_at can raise Ractor::IsolationError on classes and modules.
         let ivar_index_insn = self.push_insn(block, Insn::Const { val: Const::CAttrIndex(ivar_index) });
         self.push_insn(block, Insn::CCall {
             cfunc: rb_ivar_get_at_no_ractor_check as *const u8,
@@ -6037,6 +6038,8 @@ impl Function {
         }
 
         let layout = recv_type.shape().layout();
+        // Callers must take the SingleRactorMode patch point before specializing a class read.
+        debug_assert!(layout != ShapeLayout::RClass || !unsafe { rb_jit_multi_ractor_p() });
 
         match layout {
             ShapeLayout::RClass | ShapeLayout::Extended => {
@@ -6055,8 +6058,6 @@ impl Function {
             },
             ShapeLayout::Other => {
                 // Non-T_OBJECT, non-class/module, non-typed-data: fall back to C call
-                // NOTE: it's fine to use rb_ivar_get_at_no_ractor_check because
-                // getinstancevariable does assume_single_ractor_mode()
                 self.load_ivar_c_call(block, self_val, ivar_index)
             }
         }
@@ -6071,6 +6072,14 @@ impl Function {
             ReceiverTypeResolution::NoProfile => Counter::getivar_fallback_no_profile,
             _ => Counter::getivar_fallback_not_monomorphic,
         }
+    }
+
+    /// Reading an ivar off a class or module is Ractor-dependent: only the owner Ractor may
+    /// write them, and a non-owner must check that the value it reads is shareable. Any other
+    /// receiver is Ractor-independent, because a shareable object's ivars can no longer change
+    /// and an unshareable one is only reachable from its own Ractor.
+    fn assume_ivar_read_ractor_independent(&mut self, block: BlockId, shape: ShapeId, state: InsnId) -> bool {
+        shape.layout() != ShapeLayout::RClass || self.assume_single_ractor_mode(block, state)
     }
 
     fn try_emit_optimized_getivar(&mut self, block: BlockId, self_val: InsnId, id: ID, profiled_type: ProfiledType, state: InsnId) -> Result<InsnId, Counter> {
@@ -6089,6 +6098,9 @@ impl Function {
             // GetIvar C call fallback for getinstancevariable, so we don't
             // need to wrap it again here.
             return Err(Counter::getivar_fallback_no_side_exits);
+        }
+        if !self.assume_ivar_read_ractor_independent(block, profiled_type.shape(), state) {
+            return Err(Counter::getivar_fallback_multi_ractor);
         }
         let self_val = self.guard_heap(block, self_val, state);
         let shape = self.load_shape(block, self_val);
@@ -7127,14 +7139,14 @@ impl Function {
     }
 
     /// Remove duplicate CheckInterrupts instructions within each basic block.
-    /// Only the first CheckInterrupts in a block is needed unless an intervening
+    /// Only the last CheckInterrupts in a block is needed unless an intervening
     /// instruction writes to InterruptFlag (e.g. a call), which resets tracking.
     fn remove_duplicate_check_interrupts(&mut self) {
         for block_id in self.reverse_post_order() {
             let mut seen = false;
             let insns = std::mem::take(&mut self.blocks[block_id].insns);
             let mut new_insns = Vec::with_capacity(insns.len());
-            for insn_id in insns {
+            for insn_id in insns.into_iter().rev() {
                 let insn = &self.insns[insn_id];
                 if matches!(insn, Insn::CheckInterrupts { .. }) {
                     if seen { continue; }
@@ -7144,6 +7156,7 @@ impl Function {
                 }
                 new_insns.push(insn_id);
             }
+            new_insns.reverse();
             self.blocks[block_id].insns = new_insns;
         }
     }
@@ -7644,6 +7657,31 @@ impl Function {
         Ok(())
     }
 
+    /// Check that we have a reducible control-flow graph. Some optimizations and assumptions
+    /// assume reducibility (TODO: which?).
+    ///
+    /// A CFG is irreducible if it contains a back-edge `B->H` to a loop header `H` where `B` is
+    /// not dominated by `H`.
+    fn validate_reducible(&self) -> Result<(), ValidationError> {
+        let rpo = self.reverse_post_order();
+        let mut rpo_index = vec![0; self.blocks.len()];
+        for (idx, &block) in rpo.iter().enumerate() {
+            rpo_index[block] = idx;
+        }
+        let dominators = Dominators::new(self);
+        for block in rpo {
+            for target in self.successors(block) {
+                if rpo_index[target] <= rpo_index[block] {
+                    // This is a back-edge. Check that the target dominates the source.
+                    if !dominators.is_dominated_by(block, target) {
+                        return Err(ValidationError::IrreducibleLoopEdge(block, target));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     // This performs a dataflow def-analysis over the entire CFG to detect any
     // possibly undefined instruction operands.
     fn validate_definite_assignment(&self) -> Result<(), ValidationError> {
@@ -7780,6 +7818,7 @@ impl Function {
             | Insn::GetSpecialNumber { .. }
             | Insn::GetSpecialSymbol { .. }
             | Insn::GetBlockParam { .. }
+            | Insn::SymToProc { .. }
             | Insn::StoreField { .. } => {
                 Ok(())
             }
@@ -8106,6 +8145,7 @@ impl Function {
     /// Run all validation passes we have.
     pub fn validate(&self) -> Result<(), ValidationError> {
         self.validate_block_terminators_and_jumps()?;
+        self.validate_reducible()?;
         self.validate_definite_assignment()?;
         self.validate_insn_uniqueness()?;
         self.validate_types()?;
@@ -8214,7 +8254,14 @@ impl Function {
             Counter::getivar_fallback_no_side_exits,
             true,
             |profiled_type| profiled_type.shape(),
-            |fun, block, profiled_type| Some(fun.load_ivar(block, self_param, profiled_type, id)),
+            |fun, block, profiled_type| Some(
+                if fun.assume_ivar_read_ractor_independent(block, profiled_type.shape(), exit_id) {
+                    fun.load_ivar(block, self_param, profiled_type, id)
+                } else {
+                    fun.count(block, Counter::getivar_fallback_multi_ractor);
+                    fun.push_insn(block, Insn::GetIvar { self_val: self_param, id, ic, state: exit_id })
+                }
+            ),
             |fun, block| Some(fun.push_insn(block, Insn::GetIvar { self_val: self_param, id, ic, state: exit_id })),
         )?;
         Some((block, result.unwrap()))
@@ -9013,36 +9060,6 @@ fn add_iseq_to_hir(
                         }
                     }
                 }
-            } else if opcode == YARVINSN_getblockparamproxy || opcode == YARVINSN_trace_getblockparamproxy {
-                if get_option!(stats) {
-                    let iseq_insn_idx = exit_state.insn_idx;
-                    if let Some([block_handler_distribution]) = payload.profile.get_operand_types(iseq_insn_idx) {
-                        let summary = TypeDistributionSummary::new(block_handler_distribution);
-
-                        if summary.is_monomorphic() {
-                            let obj = summary.bucket(0).class();
-                            if unsafe { rb_IMEMO_TYPE_P(obj, imemo_iseq) == 1} {
-                                fun.count(block, Counter::getblockparamproxy_handler_iseq);
-                            } else if unsafe { rb_IMEMO_TYPE_P(obj, imemo_ifunc) == 1} {
-                                fun.count(block, Counter::getblockparamproxy_handler_ifunc);
-                            }
-                            else if obj.nil_p() {
-                                fun.count(block, Counter::getblockparamproxy_handler_nil);
-                            }
-                            else if obj.symbol_p() {
-                                fun.count(block, Counter::getblockparamproxy_handler_symbol);
-                            } else if unsafe { rb_obj_is_proc(obj).test() } {
-                                fun.count(block, Counter::getblockparamproxy_handler_proc);
-                            }
-                        } else if summary.is_polymorphic() || summary.is_skewed_polymorphic() {
-                          fun.count(block, Counter::getblockparamproxy_handler_polymorphic);
-                        } else if summary.is_megamorphic() || summary.is_skewed_megamorphic() {
-                          fun.count(block, Counter::getblockparamproxy_handler_megamorphic);
-                        }
-                    } else {
-                        fun.count(block, Counter::getblockparamproxy_handler_no_profiles);
-                    }
-                }
             }
             else {
                 profiles.profile_stack(exit_id, &exit_state);
@@ -9710,37 +9727,13 @@ fn add_iseq_to_hir(
                     });
                 }
                 YARVINSN_getblockparamproxy => {
-                    #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-                    enum ProfiledBlockHandlerFamily {
-                        Nil,
-                        IseqOrIfunc,
-                        Proc,
-                    }
-                    impl ProfiledBlockHandlerFamily {
-                        fn from_profiled_type(profiled_type: ProfiledType) -> Option<Self> {
-                            let obj = profiled_type.class();
-                            if obj.nil_p() {
-                                Some(Self::Nil)
-                            } else if unsafe {
-                                rb_IMEMO_TYPE_P(obj, imemo_iseq) == 1
-                                    || rb_IMEMO_TYPE_P(obj, imemo_ifunc) == 1
-                            } {
-                                Some(Self::IseqOrIfunc)
-                            } else if unsafe { rb_obj_is_proc(obj).test() } {
-                                Some(Self::Proc)
-                            } else {
-                                None
-                            }
-                        }
-                    }
-
                     let ep_offset = get_arg(pc, 0).as_u32();
                     let level = get_arg(pc, 1).as_u32();
                     let branch_insn_idx = exit_state.insn_idx as u32;
 
                     // `getblockparamproxy` has two semantic paths:
                     // - modified: return the already-materialized block local from EP
-                    // - unmodified: inspect the block handler and produce proxy/nil
+                    // - unmodified: inspect the block handler and produce proxy/nil/proc
                     let modified_block = fun.new_block(branch_insn_idx);
                     let unmodified_block = fun.new_block(branch_insn_idx);
                     let join_block = fun.new_block(insn_idx);
@@ -9769,199 +9762,85 @@ fn add_iseq_to_hir(
                     // does not accidentally accept symbol block handlers.
                     const _: () = assert!(RUBY_SYMBOL_FLAG & 1 == 0, "guard below rejects symbol block handlers");
 
+                    let jump_to_join_block = |fun: &mut Function, from: BlockId, val: InsnId| {
+                        let mut args = vec![val];
+                        if let Some(local) = original_local { args.push(local); }
+                        fun.push_insn(from, Insn::Jump(BranchEdge { target: join_block, args }));
+                    };
 
-                    let profiled_block_summary = payload.profile.get_operand_types(exit_state.insn_idx)
-                        .and_then(|types| types.first())
-                        .map(TypeDistributionSummary::new);
+                    // Load a block_handler, which can be proxy to ISEQ/ifunc, nil, Proc, or something else.
+                    let block_handler = fun.load_ep_env_field(unmodified_block, ep, FieldName::VM_ENV_DATA_INDEX_SPECVAL, VM_ENV_DATA_INDEX_SPECVAL, types::CInt64);
 
-                    let mut profiled_handlers = Vec::new();
-                    if let Some(summary) = profiled_block_summary.as_ref() {
-                        if summary.is_monomorphic() || summary.is_polymorphic() || summary.is_skewed_polymorphic() {
-                            for &profiled_type in summary.buckets() {
-                                if profiled_type.is_empty() {
-                                    break;
-                                }
-                                if let Some(profiled_handler) = ProfiledBlockHandlerFamily::from_profiled_type(profiled_type) {
-                                    if !profiled_handlers.contains(&profiled_handler) {
-                                        profiled_handlers.push(profiled_handler);
-                                    }
-                                }
-                            }
-                        }
-                    }
+                    // Handle two cases that use a tagged pointer:
+                    //   VM_BH_ISEQ_BLOCK_P(): block_handler & 0x03 == 0x01
+                    //   VM_BH_IFUNC_P():      block_handler & 0x03 == 0x03
+                    // So to check for either of those cases we can use: val & 0x1 == 0x1
+                    let iseq_or_ifunc_block = fun.new_block(branch_insn_idx);
+                    let nil_check_block = fun.new_block(branch_insn_idx);
+                    let tag_mask = fun.push_insn(unmodified_block, Insn::Const { val: Const::CInt64(0x1) });
+                    let tag_bits = fun.push_insn(unmodified_block, Insn::IntAnd { left: block_handler, right: tag_mask });
+                    let is_iseq_or_ifunc = fun.push_insn(unmodified_block, Insn::IsBitEqual { left: tag_bits, right: tag_mask });
+                    fun.push_insn(unmodified_block, Insn::CondBranch {
+                        val: is_iseq_or_ifunc,
+                        if_true: BranchEdge { target: iseq_or_ifunc_block, args: vec![] },
+                        if_false: BranchEdge { target: nil_check_block, args: vec![] },
+                    });
+                    // TODO(Shopify/ruby#753): GC root, so we should be able to avoid unnecessary GC tracing
+                    let proxy_val = fun.push_insn(iseq_or_ifunc_block, Insn::Const { val: Const::Value(unsafe { rb_block_param_proxy }) });
+                    jump_to_join_block(fun, iseq_or_ifunc_block, proxy_val);
 
-                    match profiled_handlers.as_slice() {
-                        // No supported profiled families. Keep the generic fallback iseq/ifunc fallback
-                        // for sites we do not specialize, such as no-profile and megamorphic sites.
-                        [] => {
-                            let block_handler = fun.load_ep_env_field(unmodified_block, ep, FieldName::VM_ENV_DATA_INDEX_SPECVAL, VM_ENV_DATA_INDEX_SPECVAL, types::CInt64);
-                            // This handles two cases which are nearly identical.
-                            // Block handler is a tagged pointer. Look at the tag.
-                            //   VM_BH_ISEQ_BLOCK_P(): block_handler & 0x03 == 0x01
-                            //   VM_BH_IFUNC_P():      block_handler & 0x03 == 0x03
-                            // So to check for either of those cases we can use: val & 0x1 == 0x1
+                    // Handle VM_BLOCK_HANDLER_NONE: the block param is nil.
+                    let nil_block = fun.new_block(branch_insn_idx);
+                    let sym_or_proc_block = fun.new_block(branch_insn_idx);
+                    let none_handler = fun.push_insn(nil_check_block, Insn::Const { val: Const::CInt64(VM_BLOCK_HANDLER_NONE.into()) });
+                    let is_none = fun.push_insn(nil_check_block, Insn::IsBitEqual { left: block_handler, right: none_handler });
+                    fun.push_insn(nil_check_block, Insn::CondBranch {
+                        val: is_none,
+                        if_true: BranchEdge { target: nil_block, args: vec![] },
+                        if_false: BranchEdge { target: sym_or_proc_block, args: vec![] },
+                    });
+                    let nil_val = fun.push_insn(nil_block, Insn::Const { val: Const::Value(Qnil) });
+                    jump_to_join_block(fun, nil_block, nil_val);
 
-                            // Bail out if the block handler is neither ISEQ nor ifunc
-                            fun.push_insn(unmodified_block, Insn::GuardAnyBitSet { val: block_handler, mask: Const::CUInt64(0x1), mask_name: None, reason: Box::new(SideExitReason::BlockParamProxyFallbackMiss), state: exit_id, recompile: Some(Recompile) });
-                            // TODO(Shopify/ruby#753): GC root, so we should be able to avoid unnecessary GC tracing
-                            let proxy_val = fun.push_insn(unmodified_block, Insn::Const { val: Const::Value(unsafe { rb_block_param_proxy }) });
-                            let mut args = vec![proxy_val];
-                            if let Some(local) = original_local {
-                                args.push(local);
-                            }
-                            fun.push_insn(unmodified_block, Insn::Jump(BranchEdge { target: join_block, args }));
-                        }
-                        // A single supported profiled family. Emit a monomorphic fast path
-                        [profiled_handler] => match profiled_handler {
-                            ProfiledBlockHandlerFamily::Nil => {
-                                let block_handler = fun.load_ep_env_field(unmodified_block, ep, FieldName::VM_ENV_DATA_INDEX_SPECVAL, VM_ENV_DATA_INDEX_SPECVAL, types::CInt64);
-                                fun.push_insn(unmodified_block, Insn::GuardBitEquals { val: block_handler, expected: Const::CInt64(VM_BLOCK_HANDLER_NONE.into()), reason: Box::new(SideExitReason::BlockParamProxyNotNil), state: exit_id, recompile: Some(Recompile) });
-                                let nil_val = fun.push_insn(unmodified_block, Insn::Const { val: Const::Value(Qnil) });
-                                let mut args = vec![nil_val];
-                                if let Some(local) = original_local {
-                                    args.push(local);
-                                }
-                                fun.push_insn(unmodified_block, Insn::Jump(BranchEdge { target: join_block, args }));
-                            }
-                            ProfiledBlockHandlerFamily::IseqOrIfunc => {
-                                let block_handler = fun.load_ep_env_field(unmodified_block, ep, FieldName::VM_ENV_DATA_INDEX_SPECVAL, VM_ENV_DATA_INDEX_SPECVAL, types::CInt64);
-                                // This handles two cases which are nearly identical.
-                                // Block handler is a tagged pointer. Look at the tag.
-                                //   VM_BH_ISEQ_BLOCK_P(): block_handler & 0x03 == 0x01
-                                //   VM_BH_IFUNC_P():      block_handler & 0x03 == 0x03
-                                // So to check for either of those cases we can use: val & 0x1 == 0x1
+                    // Prepare blocks for other cases: Everything left is a symbol or a Proc block handler.
+                    let sym_block = fun.new_block(branch_insn_idx);
+                    let dynsym_check_block = fun.new_block(branch_insn_idx);
+                    let proc_block = fun.new_block(branch_insn_idx);
 
-                                // Bail out if the block handler is neither ISEQ nor ifunc
-                                fun.push_insn(unmodified_block, Insn::GuardAnyBitSet { val: block_handler, mask: Const::CUInt64(0x1), mask_name: None, reason: Box::new(SideExitReason::BlockParamProxyNotIseqOrIfunc), state: exit_id, recompile: Some(Recompile) });
-                                // TODO(Shopify/ruby#753): GC root, so we should be able to avoid unnecessary GC tracing
-                                let proxy_val = fun.push_insn(unmodified_block, Insn::Const { val: Const::Value(unsafe { rb_block_param_proxy }) });
-                                let mut args = vec![proxy_val];
-                                if let Some(local) = original_local {
-                                    args.push(local);
-                                }
-                                fun.push_insn(unmodified_block, Insn::Jump(BranchEdge { target: join_block, args }));
-                            }
-                            ProfiledBlockHandlerFamily::Proc => {
-                                let proc_val = fun.load_ep_env_field(unmodified_block, ep, FieldName::VM_ENV_DATA_INDEX_SPECVAL, VM_ENV_DATA_INDEX_SPECVAL, types::BasicObject);
-                                let is_proc = fun.push_insn(unmodified_block, Insn::CCall {
-                                    cfunc: rb_obj_is_proc as *const u8,
-                                    recv: proc_val,
-                                    args: vec![],
-                                    name: ID!(rb_obj_is_proc),
-                                    owner: Qnil,
-                                    return_type: types::BasicObject,
-                                    elidable: true,
-                                });
-                                fun.push_insn(unmodified_block, Insn::GuardBitEquals { val: is_proc, expected: Const::Value(Qtrue), reason: Box::new(SideExitReason::BlockParamProxyNotProc), state: exit_id, recompile: Some(Recompile) });
-                                let mut args = vec![proc_val];
-                                if let Some(local) = original_local {
-                                    args.push(local);
-                                }
-                                fun.push_insn(unmodified_block, Insn::Jump(BranchEdge { target: join_block, args }));
-                            }
-                        },
-                        // Multiple supported profiled families. Emit a polymorphic dispatch
-                        _ => {
-                            let block_handler = fun.load_ep_env_field(unmodified_block, ep, FieldName::VM_ENV_DATA_INDEX_SPECVAL, VM_ENV_DATA_INDEX_SPECVAL, types::CInt64);
-                            let profiled_blocks = profiled_handlers.iter()
-                            .map(|&kind| (kind, fun.new_block(branch_insn_idx)))
-                            .collect::<Vec<_>>();
+                    // RB_STATIC_SYM_P(): (block_handler & 0xff) == RUBY_SYMBOL_FLAG
+                    let sym_mask = fun.push_insn(sym_or_proc_block, Insn::Const { val: Const::CInt64((1 << RUBY_SPECIAL_SHIFT) - 1) });
+                    let sym_bits = fun.push_insn(sym_or_proc_block, Insn::IntAnd { left: block_handler, right: sym_mask });
+                    let sym_flag = fun.push_insn(sym_or_proc_block, Insn::Const { val: Const::CInt64(RUBY_SYMBOL_FLAG.into()) });
+                    let is_static_sym = fun.push_insn(sym_or_proc_block, Insn::IsBitEqual { left: sym_bits, right: sym_flag });
+                    fun.push_insn(sym_or_proc_block, Insn::CondBranch {
+                        val: is_static_sym,
+                        if_true: BranchEdge { target: sym_block, args: vec![] },
+                        if_false: BranchEdge { target: dynsym_check_block, args: vec![] },
+                    });
 
-                            let mut current_block = unmodified_block;
+                    // RB_DYNAMIC_SYM_P(): a dynamic symbol or a Proc is a heap object, so its builtin type can be read from the RBasic flags.
+                    let rbasic_flags = fun.load_rbasic_flags(dynsym_check_block, block_handler);
+                    let t_mask = fun.push_insn(dynsym_check_block, Insn::Const { val: Const::CUInt64(RUBY_T_MASK.into()) });
+                    let t_bits = fun.push_insn(dynsym_check_block, Insn::IntAnd { left: rbasic_flags, right: t_mask });
+                    let t_symbol = fun.push_insn(dynsym_check_block, Insn::Const { val: Const::CUInt64(RUBY_T_SYMBOL.into()) });
+                    let is_dynamic_sym = fun.push_insn(dynsym_check_block, Insn::IsBitEqual { left: t_bits, right: t_symbol });
+                    fun.push_insn(dynsym_check_block, Insn::CondBranch {
+                        val: is_dynamic_sym,
+                        if_true: BranchEdge { target: sym_block, args: vec![] },
+                        if_false: BranchEdge { target: proc_block, args: vec![] },
+                    });
 
-                            for &(kind, profiled_block) in &profiled_blocks {
-                                match kind {
-                                    ProfiledBlockHandlerFamily::Nil => {
-                                        let none_handler = fun.push_insn(current_block, Insn::Const {
-                                            val: Const::CInt64(VM_BLOCK_HANDLER_NONE.into()),
-                                        });
-                                        let is_none = fun.push_insn(current_block, Insn::IsBitEqual {
-                                            left: block_handler,
-                                            right: none_handler,
-                                        });
+                    // block_handler_type_symbol: Let SymToProc call rb_sym_to_proc() and memoize the result in EP.
+                    let sym_val = fun.push_insn(sym_block, Insn::SymToProc { ep_offset, level, state: exit_id });
+                    // Unlike the branches above, this wrote the Proc to the EP local.
+                    let mut sym_args = vec![sym_val];
+                    if level == 0 { sym_args.push(sym_val); }
+                    fun.push_insn(sym_block, Insn::Jump(BranchEdge { target: join_block, args: sym_args }));
 
-                                        let next_block = fun.new_block(branch_insn_idx);
+                    // block_handler_type_proc: VM_BH_TO_PROC() is an identity cast, so no C call is needed.
+                    let proc_val = fun.load_ep_env_field(proc_block, ep, FieldName::VM_ENV_DATA_INDEX_SPECVAL, VM_ENV_DATA_INDEX_SPECVAL, types::BasicObject);
+                    jump_to_join_block(fun, proc_block, proc_val);
 
-                                        fun.push_insn(current_block, Insn::CondBranch {
-                                            val: is_none,
-                                            if_true: BranchEdge { target: profiled_block, args: vec![] },
-                                            if_false: BranchEdge { target: next_block, args: vec![] },
-                                        });
-
-                                        current_block = next_block;
-
-                                        let val = fun.push_insn(profiled_block, Insn::Const { val: Const::Value(Qnil) });
-                                        let mut args = vec![val];
-                                        if let Some(local) = original_local { args.push(local); }
-                                        fun.push_insn(profiled_block, Insn::Jump(BranchEdge { target: join_block, args }));
-
-                                    }
-                                    ProfiledBlockHandlerFamily::IseqOrIfunc => {
-                                        // This handles two cases which are nearly identical.
-                                        // Block handler is a tagged pointer. Look at the tag.
-                                        //   VM_BH_ISEQ_BLOCK_P(): block_handler & 0x03 == 0x01
-                                        //   VM_BH_IFUNC_P():      block_handler & 0x03 == 0x03
-                                        // So to check for either of those cases we can use: val & 0x1 == 0x1
-                                        let tag_mask = fun.push_insn(current_block, Insn::Const { val: Const::CInt64(0x1) });
-                                        let tag_bits = fun.push_insn(current_block, Insn::IntAnd {
-                                            left: block_handler,
-                                            right: tag_mask,
-                                        });
-                                        let is_iseq_or_ifunc = fun.push_insn(current_block, Insn::IsBitEqual {
-                                            left: tag_bits,
-                                            right: tag_mask,
-                                        });
-                                        let next_block = fun.new_block(branch_insn_idx);
-                                        fun.push_insn(current_block, Insn::CondBranch {
-                                            val: is_iseq_or_ifunc,
-                                            if_true: BranchEdge { target: profiled_block, args: vec![] },
-                                            if_false: BranchEdge { target: next_block, args: vec![] },
-                                        });
-                                        current_block = next_block;
-
-                                        // TODO(Shopify/ruby#753): GC root, so we should be able to avoid unnecessary GC tracing
-                                        let val = fun.push_insn(profiled_block, Insn::Const { val: Const::Value(unsafe { rb_block_param_proxy }) });
-                                        let mut args = vec![val];
-                                        if let Some(local) = original_local { args.push(local); }
-                                        fun.push_insn(profiled_block, Insn::Jump(BranchEdge { target: join_block, args }));
-                                    },
-                                    ProfiledBlockHandlerFamily::Proc => {
-                                        let proc_check_block = fun.new_block(branch_insn_idx);
-                                        let next_block = fun.new_block(branch_insn_idx);
-                                        fun.push_insn(current_block, Insn::Jump(BranchEdge { target: proc_check_block, args: vec![] }));
-
-                                        let proc_val = fun.load_ep_env_field(proc_check_block, ep, FieldName::VM_ENV_DATA_INDEX_SPECVAL, VM_ENV_DATA_INDEX_SPECVAL, types::BasicObject);
-                                        let proc_result = fun.push_insn(proc_check_block, Insn::CCall {
-                                            cfunc: rb_obj_is_proc as *const u8,
-                                            recv: proc_val,
-                                            args: vec![],
-                                            name: ID!(rb_obj_is_proc),
-                                            owner: Qnil,
-                                            return_type: types::BasicObject,
-                                            elidable: true,
-                                        });
-                                        let true_val = fun.push_insn(proc_check_block, Insn::Const { val: Const::Value(Qtrue) });
-                                        let is_proc = fun.push_insn(proc_check_block, Insn::IsBitEqual { left: proc_result, right: true_val });
-                                        fun.push_insn(proc_check_block, Insn::CondBranch {
-                                            val: is_proc,
-                                            if_true: BranchEdge { target: profiled_block, args: vec![] },
-                                            if_false: BranchEdge { target: next_block, args: vec![] },
-                                        });
-                                        current_block = next_block;
-
-                                        let mut args = vec![proc_val];
-                                        if let Some(local) = original_local { args.push(local); }
-                                        fun.push_insn(profiled_block, Insn::Jump(BranchEdge { target: join_block, args }));
-                                    }
-                                }
-                            }
-
-                            fun.push_insn(current_block, Insn::SideExit { state: exit_id, reason: Box::new(SideExitReason::BlockParamProxyProfileNotCovered), recompile: None });
-                        }
-                    }
-
-                    // Continue compilation from the merged continuation block at the next
-                    // instruction.
                     if let Some(local_param) = join_local {
                         state.setlocal(ep_offset, local_param);
                     }
@@ -10268,8 +10147,55 @@ fn add_iseq_to_hir(
                         None
                     };
                     let caller_splat_length = fun.monomorphic_caller_splat_length(call_info, exit_id);
-                    let send = fun.push_insn(block, Insn::Send { recv, cd, block: block_handler, args, caller_splat_length, state: exit_id, reason: Uncategorized(opcode.into()) });
-                    state.stack_push(send);
+                    if let Some(summary) = fun.polymorphic_summary(&profiles, recv, exit_id) {
+                        let join_block = fun.new_block(insn_idx);
+                        let join_param = fun.push_insn(join_block, Insn::Param);
+                        // Dedup by expected type so immediate/heap variants
+                        // under the same Ruby class can still get separate branches.
+                        let mut seen_types = Vec::with_capacity(summary.buckets().len());
+                        for &profiled_type in summary.buckets() {
+                            if profiled_type.is_empty() { break; }
+                            let expected = Type::from_profiled_type(profiled_type);
+                            if seen_types.iter().any(|ty: &Type| ty.bit_equal(expected)) {
+                                continue;
+                            }
+                            seen_types.push(expected);
+                            let has_type = fun.push_insn(block, Insn::HasType { val: recv, expected });
+                            let iftrue_block = fun.new_block(insn_idx);
+                            let fall_through = fun.new_block(insn_idx);
+                            fun.push_insn(block, Insn::CondBranch {
+                                val: has_type,
+                                if_true: BranchEdge { target: iftrue_block, args: vec![] },
+                                if_false: BranchEdge { target: fall_through, args: vec![] }
+                            });
+                            block = fall_through;
+                            // Take a fresh Snapshot rather than
+                            // reusing exit_id so type specialization resolves the receiver from
+                            // its refined, exact type instead of the polymorphic profile that is
+                            // keyed at exit_id.
+                            let snapshot = fun.push_insn(iftrue_block, Insn::Snapshot { state: Box::new(exit_state.clone()) });
+                            // Keep the other operands' profile entries visible at the fresh
+                            // Snapshot so the specialized send can still see argument profiles
+                            // (e.g. Array#[] needs a Fixnum-profiled index to be inlined). Only
+                            // the receiver's entry is dropped: it must resolve from its refined,
+                            // exact type, and resolve_receiver_type prefers profiles over types.
+                            profiles.copy_entries_except(exit_id, snapshot, recv, fun);
+                            let refined_recv = fun.push_insn(iftrue_block, Insn::RefineType { val: recv, new_type: expected });
+                            let send = fun.push_insn(iftrue_block, Insn::Send { recv: refined_recv, cd, block: block_handler, args: args.clone(), caller_splat_length, state: snapshot, reason: Uncategorized(opcode.into()) });
+                            fun.push_insn(iftrue_block, Insn::Jump(BranchEdge { target: join_block, args: vec![send] }));
+                        }
+                        // In the fallthrough case, do a generic interpreter send and then join.
+                        let reason = SendPolymorphicFallback;
+                        let send = fun.push_insn(block, Insn::Send { recv, cd, block: block_handler, args, caller_splat_length, state: exit_id, reason });
+                        fun.push_insn(block, Insn::Jump(BranchEdge { target: join_block, args: vec![send] }));
+                        state.stack_push(join_param);
+                        // Continue compilation from the join block at the next instruction.
+                        block = join_block;
+                    } else {
+                        // Maybe monomorphic; handled in type_specialize
+                        let send = fun.push_insn(block, Insn::Send { recv, cd, block: block_handler, args, caller_splat_length, state: exit_id, reason: Uncategorized(opcode.into()) });
+                        state.stack_push(send);
+                    }
 
                     if let Some(BlockHandler::BlockIseq(blockiseq)) = block_handler {
                         // Reload locals that may have been modified by the blockiseq.
@@ -10519,13 +10445,6 @@ fn add_iseq_to_hir(
                     let id = ID(get_arg(pc, 0).as_u64());
                     let ic = get_arg(pc, 1).as_ptr();
                     // ic is in arg 1
-                    // Assume single-Ractor mode to omit gen_prepare_non_leaf_call on gen_getivar
-                    // TODO: We only really need this if self_val is a class/module
-                    if !fun.assume_single_ractor_mode(block, exit_id) {
-                        // gen_getivar assumes single Ractor; side-exit into the interpreter
-                        fun.push_insn(block, Insn::SideExit { state: exit_id, reason: Box::new(SideExitReason::UnhandledYARVInsn(opcode)), recompile: None });
-                        break;  // End the block
-                    }
                     let summary = fun.profile_summary(&profiles, self_param, exit_id);
                     let self_param = fun.guard_heap(block, self_param, exit_id);
                     // Filter out profiled types we don't care to optimize
@@ -10566,13 +10485,6 @@ fn add_iseq_to_hir(
                 YARVINSN_setinstancevariable => {
                     let id = ID(get_arg(pc, 0).as_u64());
                     let ic: *const iseq_inline_iv_cache_entry = get_arg(pc, 1).as_ptr();
-                    // Assume single-Ractor mode to omit gen_prepare_non_leaf_call on gen_setivar
-                    // TODO: We only really need this if self_val is a class/module
-                    if !fun.assume_single_ractor_mode(block, exit_id) {
-                        // gen_setivar assumes single Ractor; side-exit into the interpreter
-                        fun.push_insn(block, Insn::SideExit { state: exit_id, reason: Box::new(SideExitReason::UnhandledYARVInsn(opcode)), recompile: None });
-                        break;  // End the block
-                    }
                     let val = state.stack_pop()?;
                     let unrefined_self_param = self_param;
                     let summary = fun.profile_summary(&profiles, self_param, exit_id);
@@ -11637,6 +11549,27 @@ mod validation_tests {
         function.push_insn(exit, Insn::Return { val });
         function.seal_entries();
         assert_matches_err(function.validate(), ValidationError::DuplicateInstruction(exit, val));
+    }
+
+    #[test]
+    fn irreducible_loop() {
+        // left and right jump to each other and both are reachable from the
+        // entry block: a loop with two entry points. Neither block dominates
+        // the other, so the CFG is irreducible.
+        let mut function = Function::new(std::ptr::null());
+        let entry = function.entry_block;
+        let left = function.new_block(0);
+        let right = function.new_block(0);
+        let val = function.push_insn(entry, Insn::Const { val: Const::CBool(true) });
+        function.push_insn(entry, Insn::CondBranch {
+            val,
+            if_true: BranchEdge { target: left, args: vec![] },
+            if_false: BranchEdge { target: right, args: vec![] },
+        });
+        function.push_insn(left, Insn::Jump(BranchEdge { target: right, args: vec![] }));
+        function.push_insn(right, Insn::Jump(BranchEdge { target: left, args: vec![] }));
+        function.seal_entries();
+        assert_matches_err(function.validate(), ValidationError::IrreducibleLoopEdge(left, right));
     }
 
     // The heap-fields pointer (`as_heap`, a CPtr) and the first embedded
