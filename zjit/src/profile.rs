@@ -160,7 +160,9 @@ pub type SplatLengthDistributionSummary = DistributionSummary<Option<SplatLength
 fn profile_operands(profiler: &mut Profiler, profile: &mut IseqProfile, n: usize) {
     let entry = profile.entry_mut(profiler.insn_idx);
     if entry.opnd_types.is_empty() {
-        entry.opnd_types.resize(n, TypeDistribution::new());
+        // Allocate exactly `n` distributions. A plain `resize` on an empty Vec rounds the capacity
+        // up to 4 elements, which might waste space.
+        entry.opnd_types = vec![TypeDistribution::new(); n];
     }
 
     for (i, profile_type) in entry.opnd_types.iter_mut().enumerate() {
@@ -200,7 +202,7 @@ fn profile_splat_length(profiler: &mut Profiler, profile: &mut IseqProfile, ci: 
 fn profile_self(profiler: &mut Profiler, profile: &mut IseqProfile) {
     let entry = profile.entry_mut(profiler.insn_idx);
     if entry.opnd_types.is_empty() {
-        entry.opnd_types.resize(1, TypeDistribution::new());
+        entry.opnd_types = vec![TypeDistribution::new()];
     }
     let obj = profiler.peek_at_self();
     // TODO(max): Handle GC-hidden classes like Array, Hash, etc and make them look normal or
@@ -213,10 +215,9 @@ fn profile_self(profiler: &mut Profiler, profile: &mut IseqProfile) {
 fn profile_block_handler(profiler: &mut Profiler, profile: &mut IseqProfile) {
     let entry = profile.entry_mut(profiler.insn_idx);
     if entry.opnd_types.is_empty() {
-        entry.opnd_types.resize(1, TypeDistribution::new());
+        entry.opnd_types = vec![TypeDistribution::new()];
     }
-    let obj = profiler.peek_at_block_handler();
-    let ty = ProfiledType::object(obj);
+    let ty = ProfiledType::block_handler(profiler.peek_at_block_handler());
     VALUE::from(profiler.iseq).write_barrier(ty.class());
     entry.opnd_types[0].observe(ty);
 }
@@ -252,6 +253,10 @@ impl Flags {
     const IS_STRUCT_EMBEDDED: u32 = 1 << 3;
     /// Set if the ProfiledType is used for profiling specific objects, not just classes/shapes
     const IS_OBJECT_PROFILING: u32 = 1 << 4;
+    /// The profiled block handler is an IFUNC. The imemo itself is not retained.
+    const IS_IFUNC_BLOCK_HANDLER: u32 = 1 << 5;
+    /// The profiled block handler is a Proc. The Proc object itself is not retained.
+    const IS_PROC_BLOCK_HANDLER: u32 = 1 << 6;
 
     pub fn none() -> Self { Self(Self::NONE) }
 
@@ -261,6 +266,8 @@ impl Flags {
     pub fn is_t_object(self) -> bool { (self.0 & Self::IS_T_OBJECT) != 0 }
     pub fn is_struct_embedded(self) -> bool { (self.0 & Self::IS_STRUCT_EMBEDDED) != 0 }
     pub fn is_object_profiling(self) -> bool { (self.0 & Self::IS_OBJECT_PROFILING) != 0 }
+    pub fn is_ifunc_block_handler(self) -> bool { (self.0 & Self::IS_IFUNC_BLOCK_HANDLER) != 0 }
+    pub fn is_proc_block_handler(self) -> bool { (self.0 & Self::IS_PROC_BLOCK_HANDLER) != 0 }
 }
 
 /// opt_send_without_block/opt_plus/... should store:
@@ -293,6 +300,21 @@ impl ProfiledType {
         let mut flags = Flags::none();
         flags.0 |= Flags::IS_OBJECT_PROFILING;
         Self { class: obj, shape: INVALID_SHAPE_ID, flags }
+    }
+
+    /// Profile an untagged block handler. ISEQ, Symbol, and no-block handlers are profiled as the object itself.
+    /// IFUNC and Proc handlers are recorded only as a flag to avoid retaining them and to reduce GC marking pressure.
+    fn block_handler(block_handler: VALUE) -> Self {
+        let flag = if unsafe { rb_IMEMO_TYPE_P(block_handler, imemo_ifunc) == 1 } {
+            Flags::IS_IFUNC_BLOCK_HANDLER
+        } else if unsafe { rb_obj_is_proc(block_handler).test() } {
+            Flags::IS_PROC_BLOCK_HANDLER
+        } else {
+            return Self::object(block_handler);
+        };
+        let mut ty = Self::object(Qnil);
+        ty.flags.0 |= flag;
+        ty
     }
 
     /// Profile the class and shape of the given object
@@ -340,6 +362,17 @@ impl ProfiledType {
 
     pub fn is_fixnum(&self) -> bool {
         self.class == unsafe { rb_cInteger } && self.flags.is_immediate()
+    }
+
+    /// Whether the profiled class is exactly Proc (subclasses return false).
+    ///
+    /// This is stricter than the interpreter, which accepts anything for which
+    /// `rb_obj_is_proc()` is true. That checks the object's typed data type, not its
+    /// class, so Proc subclasses pass. We use the class as a conservative approximation:
+    /// Proc has no allocator, so an object whose class is exactly Proc always has
+    /// `proc_data_type`. Subclasses fall back to a dynamic send.
+    pub fn is_proc(&self) -> bool {
+        self.class == unsafe { rb_cProc }
     }
 
     pub fn is_string(&self) -> bool {
