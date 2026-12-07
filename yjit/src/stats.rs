@@ -429,6 +429,7 @@ make_counters! {
     invokeblock_iseq_arg0_wrong_len,
     invokeblock_iseq_not_inlined,
     invokeblock_ifunc_args_splat,
+    invokeblock_ifunc_kwarg,
     invokeblock_ifunc_kw_splat,
     invokeblock_proc,
     invokeblock_symbol,
@@ -1058,10 +1059,12 @@ pub extern "C" fn rb_yjit_update_max_compile_time_ns(max_compile_time_ns: u64) {
     unsafe {
         rb_yjit_max_compile_time_ns = max_compile_time_ns;
 
-        if rb_yjit_max_compile_time_ns == 0 || rb_yjit_max_compile_time_ns > rb_yjit_total_compile_time_ns {
-            rb_yjit_compiling_p = !out_of_memory_p();
-        } else {
-            rb_yjit_compiling_p = false;
+        if yjit_enabled_p() {
+            if rb_yjit_max_compile_time_ns == 0 || rb_yjit_max_compile_time_ns > rb_yjit_total_compile_time_ns {
+                rb_yjit_compiling_p = !out_of_memory_p();
+            } else {
+                rb_yjit_compiling_p = false;
+            }
         }
     }
 }
